@@ -1,0 +1,20 @@
+{
+  "version": 3,
+  "configurePresets": [
+    {
+      "name": "ninja-v100",
+      "displayName": "Ninja + Visual C++ 2010 x64 (Kenshi ABI). Run inside the Windows SDK 7.1 x64 environment: SetEnv.cmd /x64 /release",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/ninja-v100",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release"
+      }
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "ninja-v100",
+      "configurePreset": "ninja-v100"
+    }
+  ]
+}

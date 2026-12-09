@@ -1,0 +1,36 @@
+// KenshiIronMan: Ironman mode plugin for Kenshi (RE_Kenshi loader + KenshiLib SDK).
+//
+// Step 0 scope: prove the toolchain, the SDK link and the loader contract
+// (RE_Kenshi calls startPlugin() when the mod is enabled). No game state is touched here.
+// Third-party headers (KenshiLib, MyGUI) are not warning-free at /W4:
+// C4100 unreferenced formal parameter, C4127 conditional expression is constant,
+// C4482 enum used in qualified name. Keep /W4 for our own code, silence them for the SDK.
+#pragma warning(push)
+#pragma warning(disable: 4100 4127 4482)
+#include <Debug.h>          // DebugLog / ErrorLog (KenshiLib)
+#include <kenshi/Kenshi.h>  // KenshiLib::GetKenshiVersion()
+#pragma warning(pop)
+
+#include "version.h"
+
+// RE_Kenshi plugin entry point.
+// Keep the exact declaration used by the official examples (C++ linkage, no extern "C"):
+// the loader resolves the MSVC-mangled name, and this DLL must be built with the
+// VS2010 x64 toolset so that mangling and ABI match.
+// Game globals (ou, key, gui, ...) may still be null at this point: install hooks only,
+// never dereference game state inside startPlugin().
+__declspec(dllexport) void startPlugin()
+{
+    // Not const: the inline accessors of BinaryVersion are declared non-const in Kenshi.h.
+    KenshiLib::BinaryVersion kenshiVersion = KenshiLib::GetKenshiVersion();
+
+    DebugLog(std::string("KenshiIronMan ") + KENSHI_IRONMAN_VERSION_STRING
+        + " loaded. Kenshi version: " + kenshiVersion.ToString());
+
+    if (kenshiVersion.GetPlatform() == KenshiLib::BinaryVersion::UNKNOWN)
+    {
+        // No Ironman enforcement on an unsupported binary: every game RVA comes from
+        // KenshiLib's per-version table, which is missing for this executable.
+        ErrorLog("KenshiIronMan: unknown Kenshi binary, Ironman rules are NOT enforced.");
+    }
+}

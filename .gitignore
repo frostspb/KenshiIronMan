@@ -1,0 +1,65 @@
+﻿# Reference repositories (never commit)
+refs/
+
+# Local dependencies (extracted Boost 1.60, matching KenshiLib SDK snapshots)
+deps/
+
+# Local living plan (not tracked)
+PLAN.md
+
+# OpenCode local config & memory
+.opencode/
+opencode.json
+
+# CMake & Build directories
+build/
+out/
+CMakeFiles/
+CMakeCache.txt
+cmake_install.cmake
+compile_commands.json
+Makefile
+*.ninja
+.ninja_deps
+.ninja_log
+
+# Visual Studio / MSVC
+.vs/
+*.sln
+*.vcxproj
+*.vcxproj.filters
+*.vcxproj.user
+*.user
+*.suo
+*.opensdf
+*.sdf
+*.db
+*.opendb
+*.VC.db
+ipch/
+x64/
+x86/
+Debug/
+Release/
+RelWithDebInfo/
+MinSizeRel/
+
+# Compiled C++ binaries & debug symbols
+*.obj
+*.o
+*.pch
+*.pdb
+*.ilk
+*.exp
+*.lib
+*.dll
+*.exe
+*.idb
+*.tlog
+*.log
+
+# C++ Language Servers / Editors
+.cache/
+.clangd/
+.vscode/
+.idea/
