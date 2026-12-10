@@ -12,6 +12,9 @@
 #pragma warning(pop)
 
 #include "version.h"
+#include "klog.h"
+#include "tick.h"
+#include "death_sensor.h"
 
 #if KENSHI_IRONMAN_TRACER
 #include "tracer.h"
@@ -37,6 +40,17 @@ __declspec(dllexport) void startPlugin()
         // KenshiLib's per-version table, which is missing for this executable.
         ErrorLog("KenshiIronMan: unknown Kenshi binary, Ironman rules are NOT enforced.");
     }
+
+    // Permanent log clock (D15): must run before any hook can log.
+    klog::initTiming();
+
+    // Permanent tick hub (D14): the single detour on
+    // GameWorld::_NV_mainLoop_GPUSensitiveStuff; dispatches to the tracer
+    // pulse (tracer builds only) and the death sensor.
+    if (tick::install())
+        DebugLog("KenshiIronMan tick hub: hook installed.");
+    else
+        ErrorLog("KenshiIronMan tick hub: hook FAILED to install.");
 
 #if KENSHI_IRONMAN_TRACER
     // Step 1 tracer (log-only, no behaviour change). Game globals may be null

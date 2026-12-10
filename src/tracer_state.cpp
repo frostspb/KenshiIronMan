@@ -49,8 +49,7 @@ namespace {
 boost::mutex g_pulseMutex;
 
 // ------------------------------------------------------------------ timing
-
-DWORD s_startTick = 0;
+// (s_startTick moved to klog.cpp together with initTiming / logf, D15.)
 
 // ------------------------------------------------------------------ removal counter (C4)
 
@@ -307,34 +306,15 @@ void maybeDumpPaths()
 
 // ------------------------------------------------------------------ public interface
 
-void initTiming()
-{
-    s_startTick = GetTickCount();
-    s_lastSnapshotTick = s_startTick;
-}
-
+// logf / initTiming moved to the permanent klog module (D15). The tracer keeps
+// its logf symbol so the detours stay unchanged; it just forwards the va_list.
+// klog::initTiming() is called from startPlugin() before any hook fires.
 void logf(void* caller, const char* func, const char* fmt, ...)
 {
-    char msg[1024];
     va_list args;
     va_start(args, fmt);
-    _vsnprintf_s(msg, sizeof(msg), _TRUNCATE, fmt, args);
+    klog::vline(caller, func, fmt, args);
     va_end(args);
-
-    // callerRVA = return address of the detour - module base of kenshi_x64.exe.
-    // Best effort: a caller inside another module (KenshiLib etc.) yields a
-    // meaningless number; resolve names offline against Steam_1.0.65.br.
-    const unsigned long long rva = caller
-        ? (unsigned long long)((char*)caller - (char*)GetModuleHandleW(NULL))
-        : 0;
-
-    char line[1408];
-    const double seconds = (double)(GetTickCount() - s_startTick) / 1000.0;
-    _snprintf_s(line, sizeof(line), _TRUNCATE,
-        "[+%.3f tid=%lu callerRVA=0x%I64x] %s: %s",
-        seconds, GetCurrentThreadId(), rva, func, msg);
-
-    DebugLog(line);
 }
 
 void pulse(const char* source)

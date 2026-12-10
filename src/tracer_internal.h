@@ -8,6 +8,8 @@
 
 #include <intrin.h>  // _ReturnAddress
 
+#include "klog.h"    // permanent log module (D15): the tracer builds on it
+
 // SDK headers are not warning-free at /W4 (C4100/C4127/C4482 and the
 // C4481/C4512/C4091/C4005 storm from the ogre/mygui/SDK chains); same guard as plugin.cpp.
 #pragma warning(push)
@@ -23,12 +25,11 @@ namespace tracer
     //   [+<seconds since plugin start> tid=<id> callerRVA=0x...] <func>: <message>
     // 'caller' is the return address captured in the detour (_ReturnAddress()).
     // NULL caller (snapshot / dumps / pulses) prints callerRVA=0x0.
+    // Thin forwarder onto klog::vline (D15): the [+seconds] clock and the line
+    // format live in the permanent log module now; initTiming() moved there too.
     void logf(void* caller, const char* func, const char* fmt, ...);
 
-    // Called once from install(): starts the [+seconds] clock.
-    void initTiming();
-
-    // Called by the pulse-source detours (D2/D3) after the original returns.
+    // Called by the pulse-source detours (D2; D3 moved to the tick hub, D14)
     // Owns: first-call "tick source alive" markers, the 5 s state snapshot
     // and the one-time dumps. Thread-safe (internal mutex).
     void pulse(const char* source);

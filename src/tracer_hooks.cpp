@@ -321,13 +321,10 @@ void hook_kortMainloop(KingOfRenderThread* self, float time)
     tracer::pulse("KingOfRenderThread::mainloop");
 }
 
-// D3 GameWorld::_NV_mainLoop_GPUSensitiveStuff - pulse source in game
-void (*orig_gwMainLoopGPU)(GameWorld*, float);
-void hook_gwMainLoopGPU(GameWorld* self, float time)
-{
-    orig_gwMainLoopGPU(self, time);
-    tracer::pulse("GameWorld::mainLoop_GPUSensitiveStuff");
-}
+// D3 GameWorld::_NV_mainLoop_GPUSensitiveStuff moved to the PERMANENT TICK HUB
+// (src/tick.cpp, D14): one detour per game function, forever. The hub calls
+// tracer::pulse("GameWorld::mainLoop_GPUSensitiveStuff") after the original,
+// then death_sensor::onGameTick().
 
 // ---------------------------------------------------------------- install table
 
@@ -346,7 +343,7 @@ namespace tracer {
 
 bool install()
 {
-    initTiming();
+    // initTiming() moved to klog and is called from startPlugin() (D15).
 
     int failures = 0;
 
@@ -421,8 +418,6 @@ bool install()
         (void*)KenshiLib::GetRealAddress(&InputHandler::sendEvent), (void*)hook_sendEvent, (void**)&orig_sendEvent);
     failures += addOneHook("KingOfRenderThread::mainloop",
         (void*)KenshiLib::GetRealAddress(&KingOfRenderThread::mainloop), (void*)hook_kortMainloop, (void**)&orig_kortMainloop);
-    failures += addOneHook("GameWorld::_NV_mainLoop_GPUSensitiveStuff",
-        (void*)KenshiLib::GetRealAddress(&GameWorld::_NV_mainLoop_GPUSensitiveStuff), (void*)hook_gwMainLoopGPU, (void**)&orig_gwMainLoopGPU);
 
     return failures == 0;
 }

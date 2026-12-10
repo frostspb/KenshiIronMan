@@ -79,6 +79,9 @@ endif()
 add_library(KenshiIronMan SHARED
     src/dllmain.cpp
     src/plugin.cpp
+    src/klog.cpp
+    src/tick.cpp
+    src/death_sensor.cpp
     src/tracer_hooks.cpp
     src/tracer_state.cpp)
 
@@ -115,9 +118,10 @@ if(KENSHI_IRONMAN_WARNINGS_AS_ERRORS)
     target_compile_options(KenshiIronMan PRIVATE /WX)
 endif()
 
-# Step 1 tracer (D11): log-only hooks for learning the real save/load/death
-# call chains. ON during Step 1; switch OFF from Step 2 on so the detours
-# compile out entirely (#if KENSHI_IRONMAN_TRACER in the sources).
+# Step 1 tracer (D11, amended 2026-12-10): log-only hooks for learning the
+# real save/load/death call chains. ON during development (Steps 1-7); OFF
+# only in release builds (Step 8) - the sources stay in the tree forever (D12)
+# and the detours compile out via #if KENSHI_IRONMAN_TRACER.
 option(KENSHI_IRONMAN_TRACER "Compile the Step 1 logging tracer into the plugin" ON)
 if(KENSHI_IRONMAN_TRACER)
     target_compile_definitions(KenshiIronMan PRIVATE KENSHI_IRONMAN_TRACER=1)

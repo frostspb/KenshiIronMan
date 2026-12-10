@@ -119,3 +119,62 @@ Key facts carried into Steps 2–7:
    the main tick. The title screen is pulse-dead (70 s, zero pulses/snapshots) → a menu-time guard
    needs its own driver. Exit-to-desktop only passes through `ForgottenGUI::shutDown`; the
    quit-to-menu path still needs a dedicated trace in Step 6.
+
+## Step 2 — Death sensor (0.3.0-sensor / 0.3.1-sensor, 2026-12-11)
+
+Log-only death sensor: no save/load behaviour changed. Version 0.3.1-sensor deployed to the game
+(SHA256-verified against the build output).
+
+### Architecture (D14/D15)
+- `src/klog.{h,cpp}`: permanent log module; `logf`/`initTiming` moved out of the tracer, line format
+  `[+s tid= callerRVA=0x...]` unchanged. Single choke point for the Step 8 `debug_log` switch.
+- `src/tick.{h,cpp}`: permanent tick hub owning the ONE detour on
+  `GameWorld::_NV_mainLoop_GPUSensitiveStuff` (RVA 0x7877A0); after the original it calls
+  `tracer::pulse` (tracer builds only) and `death_sensor::onGameTick()`. The tracer's D3 detour was
+  removed - one hook per address, forever.
+- `src/death_sensor.{h,cpp}`: 1.5 s polls on the main thread; the whole poll runs under one SEH guard
+  (`__try/__except` on access violation -> log + skip, never a crash); classification by direct member
+  reads (`medical.dead` / `medical.unconcious`, MedicalSystem embedded at Character+0x458); stale-pointer
+  check = vtable pointer inside the `kenshi_x64.exe` image (bounds from the PE header `SizeOfImage`);
+  player faction via `PlayerInterface::getFaction()` (0x288FC0) -> `Faction::activePlatoons` (0x208) /
+  `unloadedPlatoons` (0x220), `Platoon::_characterCountCurrent` (0xA0) summed as `unloadedMembers`;
+  verdict `SQUAD DEAD CONFIRMED` after 3 consecutive polls with `living == 0` and a non-empty roster.
+- Public interface for Steps 3-7: `death_sensor::onGameTick()`, `status()` (POD), `isSquadDead()`.
+
+### Bugs found by traces/step2_sensor.txt and fixed in 0.3.1-sensor
+1. `living = alive + unloadedMembers` excluded KO -> `DEAD CONFIRMED` fired with two unconscious (living)
+   characters; R6 requires KO to count as alive. Fix: `living = alive + ko + unloadedMembers`.
+2. Confirmation was allowed with a non-empty platoon list but an EMPTY roster -> false
+   `SQUAD DEAD CONFIRMED` at +51 s (roster fills late after newGame while `activePlatoons` is already 1).
+   Fix: confirmation requires `total > 0` (Step 7.1 wording: "roster observed non-empty").
+3. The one-shot CONFIRMED log was burned by the false positive; the real squad death later logged nothing.
+   Fix: the flag resets whenever `living > 0` (one line per death episode).
+4. `vtOk` was printed but never assigned (always 0). Fix: assigned from the vtable-in-image check.
+5. New: `SENSOR.platoon active[i] id cur orig isDead ptr` detail lines (set-change triggered) for
+   diagnosing active platoons without roster rows.
+
+### Engine-reversing results (traces step2_sensor*.txt)
+- Dead player characters STAY in `playerCharacters` for 15-141 s (0.3.0) / 4-25 s (0.3.1) and leave the
+  roster synchronously with the MAIN-thread `GameWorld::removeFromDeathParade` (callerRVA 0x79902e);
+  corpse eating / object destruction happens AFTER the roster removal, so the sensor never saw stale
+  pointers (INVALID/FAULTED paths never fired - they remain a safety net).
+- `Character::declareDead` fires on a worker thread (tid differs from main) - death state flags in
+  `medical` are already set when the next main-thread poll runs.
+- `Platoon` counters LEAD the roster: `active[0] cur=5 orig=5` while `total=0` during startup.
+- Transient "phantom" platoons (cur=0 orig=0, new id + pointer each time) appear in `activePlatoons`
+  on death polls and disappear again; a second real squad created by splitting stays ACTIVE and visible
+  in the platoon list but contributes no roster rows of its own beyond the shared roster.
+- `Platoon::isDead` becomes 1 while squad members are still KO (alive) - platoon flags/counters must
+  never be trusted for the permadeath verdict; only roster states + unloaded member counts count.
+- Scenario D (true unload beyond `PLATOON_LOAD_DISTANCE`) was never reproduced: a split squad does not
+  unload. The "unloaded squads absent from the roster" hypothesis stays open (open question 6).
+- The plugin log file (`RE_Kenshi_log.txt`, copied to traces/) is CP866-encoded.
+
+### Validation (traces/step2_sensor2.txt, 645 s session)
+- Startup: no false confirmation with an empty roster (fix 2), verdict OK at total=0.
+- KO-only phases: `alive=0 ko=5 -> living=5 verdict=OK` for minutes (fix 1).
+- Kill-all: `PENDING` -> `SQUAD DEAD CONFIRMED (living=0 for 3 polls)` exactly once, with total=2 > 0.
+- 14/14 `SENSOR.char` lines `vtOk=1`; zero `poll FAULTED` / `invalid` / `roster truncated` /
+  `player faction unavailable`; one `paused: gui->isLoading()` pause; poll-line gaps of ~30 s are the
+  heartbeat cadence, not stalls.
+- Build: zero warnings at /W4 (VC++ 2010 x64, ninja-v100 preset); deploy SHA256-verified.
