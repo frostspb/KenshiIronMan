@@ -63,3 +63,7 @@ MinSizeRel/
 .clangd/
 .vscode/
 .idea/
+
+traces/
+*.log
+
