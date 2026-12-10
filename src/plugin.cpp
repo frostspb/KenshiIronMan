@@ -13,6 +13,10 @@
 
 #include "version.h"
 
+#if KENSHI_IRONMAN_TRACER
+#include "tracer.h"
+#endif
+
 // RE_Kenshi plugin entry point.
 // Keep the exact declaration used by the official examples (C++ linkage, no extern "C"):
 // the loader resolves the MSVC-mangled name, and this DLL must be built with the
@@ -33,4 +37,13 @@ __declspec(dllexport) void startPlugin()
         // KenshiLib's per-version table, which is missing for this executable.
         ErrorLog("KenshiIronMan: unknown Kenshi binary, Ironman rules are NOT enforced.");
     }
+
+#if KENSHI_IRONMAN_TRACER
+    // Step 1 tracer (log-only, no behaviour change). Game globals may be null
+    // here: install() only resolves addresses and adds the hooks.
+    if (tracer::install())
+        DebugLog("KenshiIronMan tracer: all hooks installed.");
+    else
+        ErrorLog("KenshiIronMan tracer: some hooks FAILED to install (see log above).");
+#endif
 }

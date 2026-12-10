@@ -11,6 +11,17 @@
 - **Subagent Search Strategy:** Instruct `explore` to use targeted searches (`Get-ChildItem` / `grep` for specific keywords like `save`, `load`, `quicksave`, `autosave`, `SaveManager`, `GameWorld`, `Character`, `isDead`, `faction`, `plugin`, `hook`) and read only specific line ranges (50–100 lines around matches).
 - **Cache Findings:** Immediately save discovered headers, class names, hook entry points, and function signatures into the `project` memory block.
 
+## Step Closure & DEVLOG
+
+- **DEVLOG update per closed step:** after every closed plan step (gate checked in `PLAN.md`),
+  and before the milestone commit, delegate an update of `docs/DEVLOG.md` to the `general`
+  subagent. It must record the step's technical findings, solved problems and engine-reversing
+  results (API behaviour, offsets, call chains) in English. DEVLOG is committed to Git;
+  `PLAN.md` stays local/gitignored.
+- **Tracer sources are permanent:** never delete `src/tracer*`. Release builds compile the
+  tracer out via `KENSHI_IRONMAN_TRACER=OFF` and use a lightweight config-file `debug_log`
+  switch (Step 8) instead.
+
 ## Engineering & Safety Standards
 - **Memory Management:** Strictly use RAII and smart pointers (`std::unique_ptr`, `std::shared_ptr`); avoid raw `new`/`delete` and memory leaks inside the game process.
 - **Hooking & Game Memory:**

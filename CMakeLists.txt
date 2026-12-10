@@ -78,7 +78,9 @@ endif()
 # ---------------------------------------------------------------- plugin
 add_library(KenshiIronMan SHARED
     src/dllmain.cpp
-    src/plugin.cpp)
+    src/plugin.cpp
+    src/tracer_hooks.cpp
+    src/tracer_state.cpp)
 
 set_target_properties(KenshiIronMan PROPERTIES
     PREFIX ""          # -> KenshiIronMan.dll
@@ -88,12 +90,16 @@ target_include_directories(KenshiIronMan PRIVATE
     "${KENSHILIB_SDK_DIR}/Include"
     "${BOOST_ROOT_DIR}")
 
+# PerfTimer.h and other SDK headers call the Wide Win32 APIs (CreateMutex(L"..."));
+# without UNICODE the preprocessor resolves them to the ANSI CreateMutexA and fails.
 target_compile_definitions(KenshiIronMan PRIVATE
     WIN32_LEAN_AND_MEAN
     NOMINMAX
     _CRT_SECURE_NO_WARNINGS
     WIN32
-    _WINDOWS)
+    _WINDOWS
+    UNICODE
+    _UNICODE)
 
 # /GL + /LTCG == <WholeProgramOptimization>true</WholeProgramOptimization> in the official
 # examples. Without it the compiler may synthesize local member-function thunks, and
@@ -107,6 +113,14 @@ target_link_options(KenshiIronMan PRIVATE
 option(KENSHI_IRONMAN_WARNINGS_AS_ERRORS "Treat compiler warnings as errors (/WX)" OFF)
 if(KENSHI_IRONMAN_WARNINGS_AS_ERRORS)
     target_compile_options(KenshiIronMan PRIVATE /WX)
+endif()
+
+# Step 1 tracer (D11): log-only hooks for learning the real save/load/death
+# call chains. ON during Step 1; switch OFF from Step 2 on so the detours
+# compile out entirely (#if KENSHI_IRONMAN_TRACER in the sources).
+option(KENSHI_IRONMAN_TRACER "Compile the Step 1 logging tracer into the plugin" ON)
+if(KENSHI_IRONMAN_TRACER)
+    target_compile_definitions(KenshiIronMan PRIVATE KENSHI_IRONMAN_TRACER=1)
 endif()
 
 # Boost.Thread depends on Boost.Chrono and Boost.System (static vc100 builds shipped in the deps zip).
