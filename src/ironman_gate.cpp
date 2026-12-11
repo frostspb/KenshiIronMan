@@ -1,0 +1,645 @@
+// Ironman gate (PLAN.md Step 3, D16): implementation.
+//
+// 11 permanent hooks (one detour per address, D14):
+//   SaveManager::save, load(SaveInfo), load(string), saveGame, newGame,
+//   import, execute, showSave, showLoad, showImport, TitleScreen::_NV_show.
+// The first 10 moved from src/tracer_hooks.cpp; their tracer log lines stay
+// inside this file under #if KENSHI_IRONMAN_TRACER. Gate decisions are
+// logged unconditionally through klog ("GATE ..." lines) so the in-game test
+// run of scenario A-G can validate the state machine in release builds too.
+//
+// Session-start detection (verified against the Step 1 traces):
+//   - execute signal 4 (NEWGAME) ALWAYS starts a new session;
+//   - execute signals 2/3 (LOADGAME/IMPORTGAME) start one only while the
+//     title screen is up at the execute BEFORE point (au->titleScreen != 0,
+//     nulled mid-pipeline by deleteTitleScreen) or the _NV_show(true) flag.
+// Quit-to-menu is still unobserved: every decision line logs signal, delay,
+// the title pointer, the flag and the state so scenario F reveals the truth.
+//
+// All state lives on the main thread (execute/save/load run there); no mutex.
+
+#include "ironman_gate.h"
+#include "ironman_passport.h"
+#include "klog.h"
+#include "death_sensor.h"
+
+#if KENSHI_IRONMAN_TRACER
+#include "tracer_internal.h"
+#endif
+
+#include <intrin.h> // _ReturnAddress
+
+#pragma warning(push)
+#pragma warning(disable: 4100 4127 4482 4481 4512 4091 4005)
+#include <Debug.h>          // DebugLog / ErrorLog (free functions)
+#include <core/Functions.h> // KenshiLib::AddHook / GetRealAddress
+#include <kenshi/Globals.h>
+#include <kenshi/SaveManager.h>
+#include <kenshi/SaveFileSystem.h>
+#include <kenshi/GameWorld.h>
+#include <kenshi/KingOfRenderThread.h>
+#include <kenshi/gui/TitleScreen.h>
+#pragma warning(pop)
+
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <Windows.h>
+#include <string>
+
+namespace ironman_gate {
+
+namespace {
+
+// ------------------------------------------------------------------ state
+
+enum GateState
+{
+    STATE_MAIN_MENU = 0,
+    STATE_LOADING,
+    STATE_IN_SESSION
+    // STATE_DEAD reserved for Step 7
+};
+
+const char* stateName(GateState s)
+{
+    switch (s)
+    {
+    case STATE_MAIN_MENU:  return "MAIN_MENU";
+    case STATE_LOADING:    return "LOADING";
+    case STATE_IN_SESSION: return "IN_SESSION";
+    default:               return "?";
+    }
+}
+
+GateState  s_state       = STATE_MAIN_MENU;
+bool       s_menuShown   = false;   // set by TitleScreen::_NV_show(true)
+
+// Active run identity (empty runId = legacy session, D17 / Q7).
+std::string s_runId;
+std::string s_slotName;             // save folder name of the run
+std::string s_createdUtc;
+bool        s_passportWritten = false;
+
+// Save authorization (Q3): set only by our detour of SaveManager::save when
+// it forwards an autosave; cleared on the tick that completes the save.
+bool s_saveAuthorized = false;
+
+// Passport finalization (set when a run-slot autosave completed).
+bool  s_pendingFinalize = false;
+DWORD s_finalizeSince   = 0;
+
+// Real on-disk target of the last save, captured by the saveGame hook
+// (location + name = the slot folder the passport must be written into).
+std::string s_saveDir;
+
+// HUD message throttling (max one per 1500 ms).
+DWORD s_lastHudTick = 0;
+
+// Intro HUD message: shown ~3.5 s AFTER entering a session so the location
+// banner (which the game draws on session start) does not cover it. Zero = none pending.
+DWORD s_introHudAt = 0;
+
+const DWORD c_hudThrottleMs    = 1500;
+const DWORD c_introHudDelayMs  = 3500;
+const DWORD c_finalizeTimeoutMs = 30000;
+
+// ------------------------------------------------------------------ helpers
+
+void hud(const char* text)
+{
+    const DWORD now = GetTickCount();
+    if (now - s_lastHudTick < c_hudThrottleMs)
+        return;
+    s_lastHudTick = now;
+    GameWorld* gw = ou; // kenshi/Globals.h: ou = GameWorld*
+    if (gw == 0)
+        return;
+    gw->showPlayerAMessage(std::string(text), false);
+}
+
+// dir + separator + name, tolerating a missing/extra trailing separator.
+std::string joinDir(const std::string& dir, const std::string& name)
+{
+    if (dir.empty())
+        return name;
+    const char last = dir[dir.size() - 1];
+    if (last == '\\' || last == '/')
+        return dir + name;
+    return dir + "\\" + name;
+}
+
+// LOADING -> IN_SESSION: the original execute returned with the signal back
+// to 0 - the load/new-game pipeline has finished. May happen on the same
+// execute that started the session or on the completing (delay 1 -> 0) one.
+// NEWGAME (execute signal 4): starts a fresh run. Works from the main menu
+// AND from the pause menu (owner's decision 2026-12-11): an in-session new
+// game resets the current session context (the old run is simply abandoned;
+// its passport stays on disk untouched) and moves to LOADING of the new run.
+void startNewRun(void* caller, bool fromPauseMenu)
+{
+    s_runId = ironman_passport::newRunId();
+    s_slotName = ironman_passport::makeSlotName();
+    s_createdUtc = ironman_passport::utcNowIso();
+    s_passportWritten = false;
+    s_saveAuthorized = false;
+    s_pendingFinalize = false;
+    s_introHudAt = 0;
+    s_saveDir.clear();
+    s_state = STATE_LOADING;
+    death_sensor::reset();
+    klog::line(caller, "GATE",
+        "NEWGAME%s: new run started run_id=%s slot=%s",
+        fromPauseMenu ? " (from pause menu, session reset)" : "",
+        s_runId.c_str(), s_slotName.c_str());
+}
+
+void enterSession(void* caller)
+{
+    s_state = STATE_IN_SESSION;
+    death_sensor::reset();
+    // The intro HUD message is deferred (c_introHudDelayMs): the game's own
+    // location banner covers the HUD right after a session starts.
+    s_introHudAt = GetTickCount() + c_introHudDelayMs;
+    klog::line(caller, "GATE", "session active: state=IN_SESSION run=%d slot=\"%s\"",
+        s_runId.empty() ? 0 : 1, s_slotName.c_str());
+}
+
+// Ends the current session context (title screen shown again).
+void resetSession()
+{
+    s_runId.clear();
+    s_slotName.clear();
+    s_createdUtc.clear();
+    s_passportWritten = false;
+    s_saveAuthorized = false;
+    s_pendingFinalize = false;
+    s_introHudAt = 0;
+    s_saveDir.clear();
+    death_sensor::reset();
+}
+
+// ------------------------------------------------------------------ hooks
+
+// SaveManager::save(const std::string&, bool autosave)
+void (*orig_save)(SaveManager*, const std::string&, bool);
+void hook_save(SaveManager* self, const std::string& name, bool autosave)
+{
+#if KENSHI_IRONMAN_TRACER
+    TRACER_LOG("SaveManager::save", "name=\"%s\" autosave=%d", name.c_str(), autosave ? 1 : 0);
+#endif
+    if (s_state == STATE_IN_SESSION)
+    {
+        if (!autosave)
+        {
+            // F5 / Esc -> Save. Manual vs autosave is decided ONLY by this
+            // bool (flags 0x1 is sticky for the session, D16).
+            klog::line(_ReturnAddress(), "GATE BLOCK",
+                "manual save(name=\"%s\") blocked in session", name.c_str());
+            hud("Ironman: manual saves are blocked in this session.");
+            return; // original NOT called: autoSaveTimer stays untouched
+        }
+        if (!s_runId.empty())
+        {
+            // Periodic autosave / Step 5 timer / RE_Kenshi emergency save:
+            // redirect into the run's single slot (R1 / R3).
+            klog::line(_ReturnAddress(), "GATE",
+                "autosave redirected: \"%s\" -> slot \"%s\"", name.c_str(), s_slotName.c_str());
+            orig_save(self, s_slotName, true);
+        }
+        else
+        {
+            // Legacy session (Q7): vanilla pass-through, logged only.
+            klog::line(_ReturnAddress(), "GATE",
+                "legacy autosave passed through unchanged: \"%s\"", name.c_str());
+            orig_save(self, name, true);
+        }
+        s_saveAuthorized = true;
+        return;
+    }
+    orig_save(self, name, autosave);
+}
+
+// SaveManager::load(const SaveInfo&, bool)
+void (*orig_load_info)(SaveManager*, const SaveInfo&, bool);
+void hook_load_info(SaveManager* self, const SaveInfo& s, bool resetPos)
+{
+#if KENSHI_IRONMAN_TRACER
+    TRACER_LOG("SaveManager::load(SaveInfo)", "name=\"%s\" location=\"%s\" resetPos=%d",
+        s.name.c_str(), s.location.c_str(), resetPos ? 1 : 0);
+#endif
+    if (s_state == STATE_IN_SESSION)
+    {
+        klog::line(_ReturnAddress(), "GATE BLOCK",
+            "load(SaveInfo \"%s\") blocked in session", s.name.c_str());
+        hud("Ironman: loading is blocked during a session.");
+        return;
+    }
+    orig_load_info(self, s, resetPos);
+}
+
+// SaveManager::load(const std::string&)
+void (*orig_load_name)(SaveManager*, const std::string&);
+void hook_load_name(SaveManager* self, const std::string& name)
+{
+#if KENSHI_IRONMAN_TRACER
+    TRACER_LOG("SaveManager::load(string)", "name=\"%s\"", name.c_str());
+#endif
+    if (s_state == STATE_IN_SESSION)
+    {
+        klog::line(_ReturnAddress(), "GATE BLOCK",
+            "load(string \"%s\") blocked in session (F9)", name.c_str());
+        hud("Ironman: loading is blocked during a session.");
+        return;
+    }
+    orig_load_name(self, name);
+}
+
+// SaveManager::saveGame(location, name) - captures the real on-disk target.
+int (*orig_saveGame)(SaveManager*, const std::string&, const std::string&);
+int hook_saveGame(SaveManager* self, const std::string& location, const std::string& name)
+{
+#if KENSHI_IRONMAN_TRACER
+    TRACER_LOG("SaveManager::saveGame", "location=\"%s\" name=\"%s\"",
+        location.c_str(), name.c_str());
+#endif
+    s_saveDir = joinDir(location, name);
+    const int res = orig_saveGame(self, location, name);
+    klog::line(_ReturnAddress(), "GATE",
+        "saveGame -> \"%s\" returned %d", s_saveDir.c_str(), res);
+    return res;
+}
+
+// SaveManager::newGame(startId) - logged; the session starts in execute (signal 4).
+void (*orig_newGame)(SaveManager*, const std::string&);
+void hook_newGame(SaveManager* self, const std::string& startId)
+{
+#if KENSHI_IRONMAN_TRACER
+    TRACER_LOG("SaveManager::newGame", "startId=\"%s\"", startId.c_str());
+#endif
+    orig_newGame(self, startId);
+}
+
+// SaveManager::import(SaveInfo, flags)
+void (*orig_import)(SaveManager*, const SaveInfo&, int);
+void hook_import(SaveManager* self, const SaveInfo& s, int flags)
+{
+#if KENSHI_IRONMAN_TRACER
+    TRACER_LOG("SaveManager::import", "name=\"%s\" location=\"%s\" flags=0x%x",
+        s.name.c_str(), s.location.c_str(), flags);
+#endif
+    if (s_state == STATE_IN_SESSION)
+    {
+        klog::line(_ReturnAddress(), "GATE BLOCK",
+            "import(\"%s\") blocked in session", s.name.c_str());
+        hud("Ironman: importing is blocked during a session.");
+        return;
+    }
+    orig_import(self, s, flags);
+}
+
+// SaveManager::execute() - THE single gate point (defense in depth, D16).
+void (*orig_execute)(SaveManager*);
+void hook_execute(SaveManager* self)
+{
+    void* caller = _ReturnAddress();
+    const int signalBefore = self ? self->signal : 0;
+
+    if (self && signalBefore != 0)
+    {
+        const int flagsBefore = self->flags;
+        const int delayBefore = self->delay;
+        const std::string nameBefore = self->name;
+
+        klog::line(caller, "GATE",
+            "execute: state=%s signal=%d flags=0x%x delay=%d name=\"%s\" location=\"%s\" "
+            "title=%p menuFlag=%d run=%d authorized=%d",
+            stateName(s_state), signalBefore, flagsBefore, delayBefore,
+            nameBefore.c_str(), self->location.c_str(),
+            (void*)((au && au->titleScreen) ? au->titleScreen : 0),
+            s_menuShown ? 1 : 0, s_runId.empty() ? 0 : 1, s_saveAuthorized ? 1 : 0);
+
+        bool blocked = false;
+
+        if (s_state == STATE_IN_SESSION)
+        {
+            if (signalBefore == 4) // NEWGAME from the pause menu: allowed
+            {
+                startNewRun(caller, true);
+            }
+            else if (signalBefore == 1) // SAVEGAME
+            {
+                if (!s_runId.empty() && !s_slotName.empty())
+                    self->name = s_slotName; // force the run slot (R1)
+
+                if (!s_saveAuthorized)
+                {
+                    // Q3: an execute(SAVEGAME) without a prior authorized
+                    // save() is strictly blocked; the prefix logs callerRVA.
+                    self->signal = 0;
+                    self->delay = 0;
+                    blocked = true;
+                    klog::line(caller, "GATE BLOCK",
+                        "unauthorized execute(SAVEGAME) name=\"%s\" blocked (see callerRVA above)",
+                        nameBefore.c_str());
+                    hud("Ironman: this save was not authorized.");
+                }
+            }
+            else // LOADGAME / IMPORTGAME not from the menu
+            {
+                self->signal = 0;
+                self->delay = 0;
+                blocked = true;
+                klog::line(caller, "GATE BLOCK",
+                    "execute(signal=%d) load/import blocked in session", signalBefore);
+                hud("Ironman: loading is blocked during a session.");
+            }
+        }
+        else if (s_state == STATE_MAIN_MENU)
+        {
+            if (signalBefore == 4) // NEWGAME: always a new session
+            {
+                startNewRun(caller, false);
+            }
+            else if (signalBefore == 2 || signalBefore == 3)
+            {
+                const bool fromMenu = (au && au->titleScreen != 0) || s_menuShown;
+                if (fromMenu)
+                {
+                    // Session start from the menu (Step 4 adds the passport /
+                    // DEAD check; here we only capture the context).
+                    const std::string slot = self->name;
+                    std::string dir = self->location;
+                    if (dir.empty())
+                        dir = self->userSavePath;
+                    const std::string slotDir = joinDir(dir, slot);
+                    const ironman_passport::LockData lock = ironman_passport::readLock(slotDir);
+                    if (lock.valid)
+                    {
+                        // An ironman run: hand over its RunID (R5 checks come in Step 4).
+                        s_runId = lock.runId;
+                        s_slotName = slot;
+                        s_createdUtc = lock.createdUtc;
+                        s_passportWritten = true;
+                        s_saveDir = slotDir;
+                        klog::line(caller, "GATE",
+                            "%s: ironman run resumed slot=%s run_id=%s",
+                            signalBefore == 2 ? "LOADGAME" : "IMPORTGAME",
+                            slot.c_str(), s_runId.c_str());
+                    }
+                    else
+                    {
+                        // Legacy save: NOT adopted (D17) - vanilla session.
+                        s_runId.clear();
+                        s_slotName.clear();
+                        s_createdUtc.clear();
+                        s_passportWritten = false;
+                        s_saveDir.clear();
+                        klog::line(caller, "GATE",
+                            "%s: legacy session (no ironman.lock in \"%s\"), not adopted",
+                            signalBefore == 2 ? "LOADGAME" : "IMPORTGAME",
+                            slotDir.c_str());
+                    }
+                    s_saveAuthorized = false;
+                    s_pendingFinalize = false;
+                    s_state = STATE_LOADING;
+                }
+                else
+                {
+                    // Should not happen (in-game loads run in IN_SESSION and
+                    // were blocked there); defense in depth.
+                    self->signal = 0;
+                    self->delay = 0;
+                    blocked = true;
+                    klog::line(caller, "GATE BLOCK",
+                        "execute(signal=%d) without the title screen blocked", signalBefore);
+                }
+            }
+        }
+
+        orig_execute(self);
+
+        // AFTER: state transition + completion bookkeeping.
+        if (s_state == STATE_LOADING && self->signal == 0)
+            enterSession(caller);
+        if (!blocked && s_state == STATE_IN_SESSION && signalBefore == 1
+            && delayBefore == 0 && self->signal == 0 && s_saveAuthorized)
+        {
+            // The completing tick (delay 1 -> 0 arming tick is called inside
+            // save() and keeps signal set; it never reaches this branch).
+            s_saveAuthorized = false;
+            if (!s_runId.empty())
+            {
+                s_pendingFinalize = true;
+                s_finalizeSince = GetTickCount();
+                klog::line(caller, "GATE",
+                    "autosave completed in slot \"%s\": passport write pending",
+                    s_slotName.c_str());
+            }
+            else
+            {
+                klog::line(caller, "GATE", "legacy autosave completed (no passport)");
+            }
+        }
+        return;
+    }
+
+    // Idle execute (signal == 0, runs every frame). Only job here: if a
+    // session start completed without our seeing a non-zero signal (e.g. the
+    // pipeline nulled it between two ticks), close LOADING the same way.
+    orig_execute(self);
+    if (self && s_state == STATE_LOADING && self->signal == 0)
+        enterSession(_ReturnAddress());
+}
+
+// Menu opens: blocked in-session (the original is not called, so the game
+// never builds the save/load window at all).
+void (*orig_showSave)(SaveManager*);
+void hook_showSave(SaveManager* self)
+{
+    if (s_state == STATE_IN_SESSION)
+    {
+        klog::line(_ReturnAddress(), "GATE BLOCK", "showSave blocked in session");
+        hud("Ironman: manual saves are blocked in this session.");
+        return;
+    }
+#if KENSHI_IRONMAN_TRACER
+    TRACER_LOG("SaveManager::showSave", "save menu opened");
+#endif
+    orig_showSave(self);
+}
+
+void (*orig_showLoad)(SaveManager*);
+void hook_showLoad(SaveManager* self)
+{
+    if (s_state == STATE_IN_SESSION)
+    {
+        klog::line(_ReturnAddress(), "GATE BLOCK", "showLoad blocked in session");
+        hud("Ironman: loading is blocked during a session.");
+        return;
+    }
+#if KENSHI_IRONMAN_TRACER
+    TRACER_LOG("SaveManager::showLoad", "load menu opened");
+#endif
+    orig_showLoad(self);
+}
+
+void (*orig_showImport)(SaveManager*);
+void hook_showImport(SaveManager* self)
+{
+    if (s_state == STATE_IN_SESSION)
+    {
+        klog::line(_ReturnAddress(), "GATE BLOCK", "showImport blocked in session");
+        hud("Ironman: importing is blocked during a session.");
+        return;
+    }
+#if KENSHI_IRONMAN_TRACER
+    TRACER_LOG("SaveManager::showImport", "import menu opened");
+#endif
+    orig_showImport(self);
+}
+
+// TitleScreen::_NV_show(bool) - the title screen is (not) up. A session that
+// sees the title again ends (context reset, MAIN_MENU); the flag backs the
+// signal 2/3 menu test above.
+void (*orig_title_show)(TitleScreen*, bool);
+void hook_title_show(TitleScreen* self, bool on)
+{
+#if KENSHI_IRONMAN_TRACER
+    TRACER_LOG("TitleScreen::_NV_show", "on=%d", on ? 1 : 0);
+#endif
+    s_menuShown = on;
+    if (on && s_state != STATE_MAIN_MENU)
+    {
+        klog::line(_ReturnAddress(), "GATE",
+            "title screen shown again: session ends, state %s -> MAIN_MENU",
+            stateName(s_state));
+        s_state = STATE_MAIN_MENU;
+        resetSession();
+    }
+    orig_title_show(self, on);
+}
+
+// ------------------------------------------------------------------ install
+
+int addOneHook(const char* name, void* target, void* detour, void** original)
+{
+    if (KenshiLib::AddHook(target, detour, original) == KenshiLib::SUCCESS)
+        return 0;
+    ErrorLog(std::string("KenshiIronMan gate: hook FAILED: ").append(name).c_str());
+    return 1;
+}
+
+} // namespace
+
+void onGameTick()
+{
+    // Deferred intro HUD message (delayed so the location banner does not
+    // cover it). Retried every tick until the game world exists.
+    if (s_introHudAt != 0 && GetTickCount() >= s_introHudAt)
+    {
+        GameWorld* gw = ou;
+        if (gw != 0)
+        {
+            s_introHudAt = 0;
+            s_lastHudTick = GetTickCount(); // bypass the throttle on purpose
+            gw->showPlayerAMessage(
+                std::string("Ironman: manual saves and loading are blocked for this run."), false);
+        }
+    }
+
+    if (!s_pendingFinalize)
+        return;
+
+    if (s_runId.empty() || s_slotName.empty())
+    {
+        klog::line(0, "GATE", "finalize skipped: no run identity (run=%d)", 0);
+        s_pendingFinalize = false;
+        return;
+    }
+    if (s_saveDir.empty())
+    {
+        klog::line(0, "GATE", "finalize skipped: saveGame never captured a target dir");
+        s_pendingFinalize = false;
+        return;
+    }
+
+    // The slot folder must exist and SaveFileSystem must be idle.
+    const bool folderExists = (GetFileAttributesW(
+        std::wstring(s_saveDir.begin(), s_saveDir.end()).c_str())
+        != INVALID_FILE_ATTRIBUTES);
+
+    SaveFileSystem* sfs = SaveFileSystem::getSingleton();
+    const bool busy = sfs ? sfs->busy() : false;
+    const bool saving = sfs ? (sfs->state == SaveFileSystem::SAVING) : false;
+
+    if (!folderExists || busy || saving)
+    {
+        if (GetTickCount() - s_finalizeSince > c_finalizeTimeoutMs)
+        {
+            klog::line(0, "GATE",
+                "finalize TIMEOUT after %u ms (folder=%d busy=%d saving=%d) - giving up",
+                (unsigned)c_finalizeTimeoutMs, folderExists ? 1 : 0, busy ? 1 : 0,
+                saving ? 1 : 0);
+            s_pendingFinalize = false;
+        }
+        return;
+    }
+
+    // Idempotent: re-written after EVERY completed autosave (SaveFileSystem
+    // may recreate the slot folder), and the registry line is refreshed too.
+    if (ironman_passport::writeLock(s_saveDir, s_runId, s_slotName, s_createdUtc)
+        && ironman_passport::registerRun(s_runId, s_slotName, s_createdUtc, "ALIVE"))
+    {
+        s_passportWritten = true;
+        s_pendingFinalize = false;
+        klog::line(0, "GATE",
+            "passport written: lock=\"%s\\ironman.lock\" registry=\"%s\" run_id=%s",
+            s_saveDir.c_str(), ironman_passport::registryPath().c_str(), s_runId.c_str());
+    }
+    else
+    {
+        klog::line(0, "GATE", "passport write FAILED (lock or registry) - retry next tick");
+        s_finalizeSince = GetTickCount(); // keep trying within a fresh window
+    }
+}
+
+// install(): public, declared in ironman_gate.h (still inside the
+// ironman_gate namespace opened at the top of the file).
+
+bool install()
+{
+    int failures = 0;
+
+    failures += addOneHook("SaveManager::save",
+        (void*)KenshiLib::GetRealAddress(&SaveManager::save), (void*)hook_save, (void**)&orig_save);
+    failures += addOneHook("SaveManager::load(SaveInfo)",
+        (void*)KenshiLib::GetRealAddress(static_cast<void (SaveManager::*)(const SaveInfo&, bool)>(&SaveManager::load)),
+        (void*)hook_load_info, (void**)&orig_load_info);
+    failures += addOneHook("SaveManager::load(string)",
+        (void*)KenshiLib::GetRealAddress(static_cast<void (SaveManager::*)(const std::string&)>(&SaveManager::load)),
+        (void*)hook_load_name, (void**)&orig_load_name);
+    failures += addOneHook("SaveManager::saveGame",
+        (void*)KenshiLib::GetRealAddress(&SaveManager::saveGame), (void*)hook_saveGame, (void**)&orig_saveGame);
+    failures += addOneHook("SaveManager::newGame",
+        (void*)KenshiLib::GetRealAddress(&SaveManager::newGame), (void*)hook_newGame, (void**)&orig_newGame);
+    failures += addOneHook("SaveManager::import",
+        (void*)KenshiLib::GetRealAddress(&SaveManager::import), (void*)hook_import, (void**)&orig_import);
+    failures += addOneHook("SaveManager::execute",
+        (void*)KenshiLib::GetRealAddress(&SaveManager::execute), (void*)hook_execute, (void**)&orig_execute);
+    failures += addOneHook("SaveManager::showSave",
+        (void*)KenshiLib::GetRealAddress(&SaveManager::showSave), (void*)hook_showSave, (void**)&orig_showSave);
+    failures += addOneHook("SaveManager::showLoad",
+        (void*)KenshiLib::GetRealAddress(&SaveManager::showLoad), (void*)hook_showLoad, (void**)&orig_showLoad);
+    failures += addOneHook("SaveManager::showImport",
+        (void*)KenshiLib::GetRealAddress(&SaveManager::showImport), (void*)hook_showImport, (void**)&orig_showImport);
+    failures += addOneHook("TitleScreen::_NV_show",
+        (void*)KenshiLib::GetRealAddress(&TitleScreen::_NV_show), (void*)hook_title_show, (void**)&orig_title_show);
+
+    return failures == 0;
+}
+
+} // namespace ironman_gate

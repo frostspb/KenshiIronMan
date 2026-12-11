@@ -40,40 +40,12 @@
 namespace {
 
 // ---------------------------------------------------------------- A. SaveManager
-
-// A1 SaveManager::save(const std::string&, bool autosave)
-void (*orig_save)(SaveManager*, const std::string&, bool);
-void hook_save(SaveManager* self, const std::string& name, bool autosave)
-{
-    TRACER_LOG("SaveManager::save", "name=\"%s\" autosave=%d", name.c_str(), autosave ? 1 : 0);
-    orig_save(self, name, autosave);
-}
-
-// A2 SaveManager::load(const SaveInfo&, bool resetPos)
-void (*orig_load_info)(SaveManager*, const SaveInfo&, bool);
-void hook_load_info(SaveManager* self, const SaveInfo& s, bool resetPos)
-{
-    TRACER_LOG("SaveManager::load(SaveInfo)", "name=\"%s\" location=\"%s\" resetPos=%d",
-        s.name.c_str(), s.location.c_str(), resetPos ? 1 : 0);
-    orig_load_info(self, s, resetPos);
-}
-
-// A3 SaveManager::load(const std::string&)
-void (*orig_load_name)(SaveManager*, const std::string&);
-void hook_load_name(SaveManager* self, const std::string& name)
-{
-    TRACER_LOG("SaveManager::load(string)", "name=\"%s\"", name.c_str());
-    orig_load_name(self, name);
-}
-
-// A4 SaveManager::saveGame(location, name) - the real on-disk target
-int (*orig_saveGame)(SaveManager*, const std::string&, const std::string&);
-int hook_saveGame(SaveManager* self, const std::string& location, const std::string& name)
-{
-    TRACER_LOG("SaveManager::saveGame", "location=\"%s\" name=\"%s\"",
-        location.c_str(), name.c_str());
-    return orig_saveGame(self, location, name);
-}
+//
+// A1 save, A2/A3 load, A4 saveGame, A6 newGame, A7 import, A8 execute,
+// A10 showSave/showLoad and B5 TitleScreen::_NV_show MOVED to the permanent
+// Ironman gate (src/ironman_gate.cpp, D16): one detour per game function,
+// forever. Their tracer log lines live on inside the gate detours under
+// #if KENSHI_IRONMAN_TRACER.
 
 // A5 SaveManager::loadGame(location, name)
 int (*orig_loadGame)(SaveManager*, const std::string&, const std::string&);
@@ -85,37 +57,13 @@ int hook_loadGame(SaveManager* self, const std::string& location, const std::str
 }
 
 // A6 SaveManager::newGame(startId) - passport creation point (R4)
-void (*orig_newGame)(SaveManager*, const std::string&);
-void hook_newGame(SaveManager* self, const std::string& startId)
-{
-    TRACER_LOG("SaveManager::newGame", "startId=\"%s\"", startId.c_str());
-    orig_newGame(self, startId);
-}
+// MOVED to ironman_gate.cpp.
 
 // A7 SaveManager::import(SaveInfo, flags) - alternative load path
-void (*orig_import)(SaveManager*, const SaveInfo&, int);
-void hook_import(SaveManager* self, const SaveInfo& s, int flags)
-{
-    TRACER_LOG("SaveManager::import", "name=\"%s\" location=\"%s\" flags=0x%x",
-        s.name.c_str(), s.location.c_str(), flags);
-    orig_import(self, s, flags);
-}
+// MOVED to ironman_gate.cpp.
 
-// A8 SaveManager::execute() - logs the pending request before/after (only when signal != 0)
-void (*orig_execute)(SaveManager*);
-void hook_execute(SaveManager* self)
-{
-    const int signalBefore = self ? self->signal : 0;
-    if (signalBefore != 0)
-        TRACER_LOG("SaveManager::execute", "BEFORE signal=%d flags=0x%x delay=%d name=\"%s\" location=\"%s\"",
-            self->signal, self->flags, self->delay, self->name.c_str(), self->location.c_str());
-    orig_execute(self);
-    const int signalAfter = self ? self->signal : 0;
-    if (signalBefore != 0 || signalAfter != 0)
-        TRACER_LOG("SaveManager::execute", "AFTER signal=%d name=\"%s\" location=\"%s\"",
-            signalAfter, self ? self->name.c_str() : "(null)",
-            self ? self->location.c_str() : "(null)");
-}
+// A8 SaveManager::execute() - the single operation pipeline
+// MOVED to ironman_gate.cpp.
 
 // A9 SaveManager::updateAutoSave() - logs only when autoSaveTimer is reset
 void (*orig_updateAutoSave)(SaveManager*);
@@ -128,20 +76,7 @@ void hook_updateAutoSave(SaveManager* self)
             timerBefore, self->autoSaveTimer);
 }
 
-// A10 menu opens
-void (*orig_showSave)(SaveManager*);
-void hook_showSave(SaveManager* self)
-{
-    TRACER_LOG("SaveManager::showSave", "save menu opened");
-    orig_showSave(self);
-}
-
-void (*orig_showLoad)(SaveManager*);
-void hook_showLoad(SaveManager* self)
-{
-    TRACER_LOG("SaveManager::showLoad", "load menu opened");
-    orig_showLoad(self);
-}
+// A10 menu opens: showSave / showLoad MOVED to ironman_gate.cpp.
 
 // A11 SaveManager::scanGames overloads - dump the list after the original
 int (*orig_scanGames)(SaveManager*, lektor<SaveInfo>&, bool);
@@ -192,13 +127,7 @@ TitleScreen* hook_title_ctor(TitleScreen* self)
     return orig_title_ctor(self);
 }
 
-// B5 TitleScreen::_NV_show(bool) (virtual twin)
-void (*orig_title_show)(TitleScreen*, bool);
-void hook_title_show(TitleScreen* self, bool on)
-{
-    TRACER_LOG("TitleScreen::_NV_show", "on=%d", on ? 1 : 0);
-    orig_title_show(self, on);
-}
+// B5 TitleScreen::_NV_show(bool) MOVED to ironman_gate.cpp.
 
 // B6 KingOfRenderThread::deleteTitleScreen
 void (*orig_deleteTitleScreen)(KingOfRenderThread*);
@@ -348,30 +277,12 @@ bool install()
     int failures = 0;
 
     // A: save/load path
-    failures += addOneHook("SaveManager::save",
-        (void*)KenshiLib::GetRealAddress(&SaveManager::save), (void*)hook_save, (void**)&orig_save);
-    failures += addOneHook("SaveManager::load(SaveInfo)",
-        (void*)KenshiLib::GetRealAddress(static_cast<void (SaveManager::*)(const SaveInfo&, bool)>(&SaveManager::load)),
-        (void*)hook_load_info, (void**)&orig_load_info);
-    failures += addOneHook("SaveManager::load(string)",
-        (void*)KenshiLib::GetRealAddress(static_cast<void (SaveManager::*)(const std::string&)>(&SaveManager::load)),
-        (void*)hook_load_name, (void**)&orig_load_name);
-    failures += addOneHook("SaveManager::saveGame",
-        (void*)KenshiLib::GetRealAddress(&SaveManager::saveGame), (void*)hook_saveGame, (void**)&orig_saveGame);
+    // A1 save, A2/A3 load, A4 saveGame, A6 newGame, A7 import, A8 execute,
+    // A10 showSave/showLoad: MOVED to ironman_gate.cpp (D16). Tracer keeps:
     failures += addOneHook("SaveManager::loadGame",
         (void*)KenshiLib::GetRealAddress(&SaveManager::loadGame), (void*)hook_loadGame, (void**)&orig_loadGame);
-    failures += addOneHook("SaveManager::newGame",
-        (void*)KenshiLib::GetRealAddress(&SaveManager::newGame), (void*)hook_newGame, (void**)&orig_newGame);
-    failures += addOneHook("SaveManager::import",
-        (void*)KenshiLib::GetRealAddress(&SaveManager::import), (void*)hook_import, (void**)&orig_import);
-    failures += addOneHook("SaveManager::execute",
-        (void*)KenshiLib::GetRealAddress(&SaveManager::execute), (void*)hook_execute, (void**)&orig_execute);
     failures += addOneHook("SaveManager::updateAutoSave",
         (void*)KenshiLib::GetRealAddress(&SaveManager::updateAutoSave), (void*)hook_updateAutoSave, (void**)&orig_updateAutoSave);
-    failures += addOneHook("SaveManager::showSave",
-        (void*)KenshiLib::GetRealAddress(&SaveManager::showSave), (void*)hook_showSave, (void**)&orig_showSave);
-    failures += addOneHook("SaveManager::showLoad",
-        (void*)KenshiLib::GetRealAddress(&SaveManager::showLoad), (void*)hook_showLoad, (void**)&orig_showLoad);
     failures += addOneHook("SaveManager::scanGames",
         (void*)KenshiLib::GetRealAddress(static_cast<int (SaveManager::*)(lektor<SaveInfo>&, bool)>(&SaveManager::scanGames)),
         (void*)hook_scanGames, (void**)&orig_scanGames);
@@ -388,8 +299,6 @@ bool install()
         (void*)KenshiLib::GetRealAddress(&TitleScreen::loadGame), (void*)hook_title_loadGame, (void**)&orig_title_loadGame);
     failures += addOneHook("TitleScreen::_CONSTRUCTOR",
         (void*)KenshiLib::GetRealAddress(&TitleScreen::_CONSTRUCTOR), (void*)hook_title_ctor, (void**)&orig_title_ctor);
-    failures += addOneHook("TitleScreen::_NV_show",
-        (void*)KenshiLib::GetRealAddress(&TitleScreen::_NV_show), (void*)hook_title_show, (void**)&orig_title_show);
     failures += addOneHook("KingOfRenderThread::deleteTitleScreen",
         (void*)KenshiLib::GetRealAddress(&KingOfRenderThread::deleteTitleScreen), (void*)hook_deleteTitleScreen, (void**)&orig_deleteTitleScreen);
     failures += addOneHook("GameWorld::resetGame",

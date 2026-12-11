@@ -82,6 +82,8 @@ add_library(KenshiIronMan SHARED
     src/klog.cpp
     src/tick.cpp
     src/death_sensor.cpp
+    src/ironman_passport.cpp
+    src/ironman_gate.cpp
     src/tracer_hooks.cpp
     src/tracer_state.cpp)
 
@@ -143,7 +145,8 @@ target_link_libraries(KenshiIronMan PRIVATE
     "${KENSHILIB_SDK_DIR}/Libraries/OgreMain_x64.lib"
     "${KENSHI_IRONMAN_BOOST_THREAD_LIB}"
     "${KENSHI_IRONMAN_BOOST_CHRONO_LIB}"
-    "${KENSHI_IRONMAN_BOOST_SYSTEM_LIB}")
+    "${KENSHI_IRONMAN_BOOST_SYSTEM_LIB}"
+    ole32) # ironman_passport: CoCreateGuid / StringFromGUIDW
 
 # ---------------------------------------------------------------- mod packaging
 # Layout required by RE_Kenshi: <Kenshi>/mods/KenshiIronMan/

@@ -649,4 +649,23 @@ bool isSquadDead()
     return s_deadConfirmed;
 }
 
+void reset()
+{
+    // New session (ironman_gate): forget the verdict, the previous tables
+    // and the counters. The next poll re-lists everyone (a fresh session
+    // starts with a pause anyway while the world reloads).
+    memset(&s_status, 0, sizeof(s_status));
+    s_confirmCount = 0;
+    s_deadConfirmed = false;
+    s_deadLogged = false;
+    s_pauseReason = PAUSE_NONE;
+    s_lastPollTick = 0;
+    s_prevCount = 0;
+    s_firstPollAfterPause = true;
+    s_prevPlatCount = 0;
+    s_platsPrintedOnce = false;
+    s_prevAPlatCount = 0;
+    s_aPlatsPrintedOnce = false;
+}
+
 } // namespace death_sensor

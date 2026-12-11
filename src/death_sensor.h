@@ -58,4 +58,8 @@ namespace death_sensor
 
     // True after 3 consecutive polls with living == 0. Sticky for the run.
     bool isSquadDead();
+
+    // Forgets the verdict, the previous character/platoon tables and the
+    // counters; called by ironman_gate when a session starts or ends.
+    void reset();
 }

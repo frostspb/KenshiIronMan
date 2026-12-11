@@ -178,3 +178,82 @@ Log-only death sensor: no save/load behaviour changed. Version 0.3.1-sensor depl
   `player faction unavailable`; one `paused: gui->isLoading()` pause; poll-line gaps of ~30 s are the
   heartbeat cadence, not stalls.
 - Build: zero warnings at /W4 (VC++ 2010 x64, ninja-v100 preset); deploy SHA256-verified.
+
+## Step 3 — Ironman gate and passport (0.4.0-gate / 0.4.1-gate, 2026-12-11)
+
+The save/load pipeline is now gated. New components (`ironman_passport`, `ironman_gate`) plus 11
+permanent hooks; the log-only tracer keeps its 20 hooks and listens through them under
+`#if KENSHI_IRONMAN_TRACER` (tracer 20 + tick hub 1 + gate 11 = 32 detours, one per address).
+
+### Architecture (D16/D17)
+- `src/ironman_passport.{h,cpp}`: pure Win32, no SDK. `RunID` = `CoCreateGuid` formatted by hand with
+  `_snprintf_s` — `StringFromGUIDW` is invisible through the VC10 `WIN32_LEAN_AND_MEAN` header chain.
+  Slot name `Ironman-YYYYMMDD-HHMMSS` (local time). Every write is atomic: `<path>.tmp` → `WriteFile`
+  → `FlushFileBuffers` → `MoveFileExW(MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH)`, so a crash
+  mid-write can never leave a truncated passport or registry. `ironman.lock` = `key=value` lines
+  (`version`/`run_id`/`slot`/`created_utc`); `ironman_registry.dat` in `%LOCALAPPDATA%\RE_Kenshi\` =
+  one line per run `run_id|status|slot|created_utc|updated_utc`, upserted on rewrite.
+- `src/ironman_gate.{h,cpp}`: state machine `MAIN_MENU → LOADING → IN_SESSION` (`DEAD` reserved for
+  Step 7), all state on the main thread, no mutex. Hooks: `SaveManager::{save, load(SaveInfo),
+  load(string), saveGame, newGame, import, execute, showSave, showLoad, showImport}` +
+  `TitleScreen::_NV_show`; the first ten moved out of `tracer_hooks.cpp` so no address is detoured
+  twice. Gate decisions log unconditionally through `klog` (`GATE` / `GATE BLOCK`, prefixed with
+  `callerRVA`).
+- Rules enforced: in-session manual `save(name,false)` / both `load` / `import` / `showSave` /
+  `showLoad` / `showImport` are blocked without calling the original; autosave is redirected into the
+  run slot with `saveAuthorized=true`; `execute(SAVEGAME)` without authorization is strictly blocked
+  (`signal=0`, `delay=0`, caller logged); `execute` signals 2/3 in-session are blocked. Legacy
+  sessions (no `ironman.lock`, D17/Q7) keep vanilla autosaves — pass-through + log, no passport, no
+  registry entry, manual save/load still blocked.
+- Passport finalisation runs in `ironman_gate::onGameTick()` (tick hub, after the death sensor): wait
+  for the slot folder to exist, `SaveFileSystem` not `busy()` and `state != SAVING` (30 s timeout),
+  then atomically rewrite `ironman.lock` and the registry line (status `ALIVE`) — idempotent, after
+  every completed autosave.
+- Session start = `execute` signal 4 anywhere, or signals 2/3 only while `au->titleScreen != 0` at
+  the execute **before** point (or the `_NV_show(true)` flag). `LOADING → IN_SESSION` is evaluated
+  after **every** execute, because the load pipeline spans two: `load()` arms `delay=1` and the tick
+  completes `delay=0`. `death_sensor::reset()` on every session change. HUD via
+  `ou->showPlayerAMessage(text,false)`, max one per 1500 ms.
+- 0.4.1-gate: `NEWGAME` from the pause menu is allowed — `execute` signal 4 while `IN_SESSION` calls
+  `startNewRun` (session reset, new RunID/slot, the old run's passport is left on disk); the intro HUD
+  is deferred 3.5 s so it does not collide with the game's location banner.
+
+### Engine-reversing results (traces/step3_gate*.txt)
+- The gate model holds: every block leaked **nothing** — zero `saveGame`/`loadGame` lines after any
+  `GATE BLOCK` in all three runs, and "execute with `signal == 0` is a no-op" (design risk 2) is
+  confirmed empirically.
+- Autosave redirect works end to end: `save("autosaveN", 1)` → `orig_save(slot, true)` →
+  `saveGame(location, slot)`; 4 autosaves in runs 1-2 all landed in one `Ironman-…` folder, passport
+  and registry rewritten each time, and no `autosave0/1/2` folder was touched.
+- `SaveManager::saveGame` returns **0 on success** — it is an async submission code, not a failure
+  indicator; do not treat 0 as an error.
+- Menu-vs-session marker split confirmed: `au->titleScreen` is non-null only at the execute-before
+  point of menu starts (New Game / Load / Continue) and null for in-game requests; every in-session
+  execute logged `title=0x0 menuFlag=0`. The call site itself does not discriminate — the marker is
+  nulled mid-pipeline by `deleteTitleScreen`.
+- NEWGAME from the pause menu: `SaveManager::newGame` (MyGUI caller) → one `execute` signal=4 delay=0
+  from the world tick `0x7880b6` while `au->titleScreen` is null → synchronous reset (`resetGame` →
+  `clearAndReset`, old characters purged via `removeFromDeathParade`). `newGame` mutates
+  `sm.name`/`location` before the gate sees `execute` — harmless, the next redirect restores them.
+- New Game still writes **no** save: the first passport write happens only after the first completed
+  autosave.
+- `sm.currentGame` sticks to the *previous* run's slot after `newGame` (the engine never updates it),
+  so Continue (`0x913eef`) can target a stale slot — the gate never relies on `currentGame`; flagged
+  as a Step 6 watch item.
+- Exit-to-desktop (`ForgottenGUI::shutDown`) triggers **no** autosave → rule R3 "autosave on quit"
+  needs the Step 6 exit interception.
+- Quit-to-menu was never reproduced in Step 3 either: every run ended via quit-to-desktop, no
+  `TitleScreen` recreation and no second `_CONSTRUCTOR` after boot.
+- The sensor's empty-roster protection survives a session reset (`living=0` with `total=0` →
+  `verdict=OK`, no false `DEAD`).
+- Tracer noise: `SaveManager::updateAutoSave` logs ~100 lines/s (timer-reset detection) — to be
+  level-gated in Step 8.
+
+### Build fixes and deploy
+- 0.4.0-gate first build failed with 13 errors: `klog::line` takes `void*`, so a `const void*` detour
+  caller is C2664 (use `void* caller = _ReturnAddress()`); helpers must be declared **above** their
+  use in the same TU (C3861); `StringFromGUIDW` missing → hand-rolled GUID formatting. Rebuilt clean
+  at /W4, deployed SHA256 `8733AF67…6158`, 105 472 B.
+- 0.4.1-gate (pause-menu NEWGAME + deferred intro HUD): zero warnings, deployed SHA256
+  `C66F528011462AF2B8C41A447A990D81686C745616E22471A0BF830173854679`, 105 984 B.
+- CMake: `+ironman_passport.cpp` `+ironman_gate.cpp`, link `ole32`.

@@ -8,6 +8,7 @@
 
 #include "tick.h"
 #include "death_sensor.h"
+#include "ironman_gate.h"
 
 #if KENSHI_IRONMAN_TRACER
 #include "tracer_internal.h"
@@ -48,6 +49,10 @@ void hook_gwMainLoopGPU(GameWorld* self, float time)
     // Death sensor poll (Step 2, log-only). All sensor state lives on the
     // main thread - no mutex needed (call chain is single-threaded here).
     death_sensor::onGameTick();
+
+    // Ironman gate (Step 3): passport finalization after a completed
+    // autosave (waits for SaveFileSystem to become idle). No-op otherwise.
+    ironman_gate::onGameTick();
 }
 
 } // namespace

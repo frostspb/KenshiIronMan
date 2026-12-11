@@ -14,6 +14,7 @@
 #include "version.h"
 #include "klog.h"
 #include "tick.h"
+#include "ironman_gate.h"
 #include "death_sensor.h"
 
 #if KENSHI_IRONMAN_TRACER
@@ -39,6 +40,16 @@ __declspec(dllexport) void startPlugin()
         // No Ironman enforcement on an unsupported binary: every game RVA comes from
         // KenshiLib's per-version table, which is missing for this executable.
         ErrorLog("KenshiIronMan: unknown Kenshi binary, Ironman rules are NOT enforced.");
+    }
+    else
+    {
+        // Ironman gate (Step 3, D16): the session state machine and the 11
+        // permanent save/load hooks. Only on a supported binary: the gate
+        // blocks and rewrites game state, a wrong RVA table is not an option.
+        if (ironman_gate::install())
+            DebugLog("KenshiIronMan ironman gate: all 11 hooks installed.");
+        else
+            ErrorLog("KenshiIronMan ironman gate: some hooks FAILED to install (see log above).");
     }
 
     // Permanent log clock (D15): must run before any hook can log.
