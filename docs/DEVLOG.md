@@ -257,3 +257,62 @@ permanent hooks; the log-only tracer keeps its 20 hooks and listens through them
 - 0.4.1-gate (pause-menu NEWGAME + deferred intro HUD): zero warnings, deployed SHA256
   `C66F528011462AF2B8C41A447A990D81686C745616E22471A0BF830173854679`, 105 984 B.
 - CMake: `+ironman_passport.cpp` `+ironman_gate.cpp`, link `ole32`.
+
+## Step 4 — Load gate (0.5.0-loadgate / 0.5.1-loadgate, 2026-12-11)
+
+Rule R5 is now enforced in front of the menu: a Load / Continue / Import request may only proceed when
+the target save folder carries a valid `ironman.lock` whose `run_id` is not marked DEAD in
+`%LOCALAPPDATA%\RE_Kenshi\ironman_registry.dat`. No new hook addresses were added - the check rides on
+the Step 3 save-manager detours (gate 11 + tracer 20 + tick hub 1 = 32, one per address).
+
+### Passport API (0.5.0)
+- `ironman_passport` gained `enum RunStatus { RUN_NOT_FOUND, RUN_ALIVE, RUN_DEAD }` plus
+  `runStatusByRunId()` / `runStatusBySlot()`.
+- The registry is **re-read from disk on every query** - no cached copy, so a hand-edited or externally
+  rewritten registry is honoured immediately. One line per run
+  `run_id|status|slot|created_utc|updated_utc`; the lookup matches field index 0 (`run_id`) or index 2
+  (`slot`). The slot lookup is the tamper check: a registry line that outlives its lock file means the
+  passport was deleted by hand.
+
+### Gate design
+- `judgeMenuLoad()` classifies the target folder, `checkMenuLoad()` applies the verdict:
+  `ALLOW_RUN` (lock present, registry line live), `ALLOW_LEGACY` (no lock, no registry line for that
+  slot), `BLOCK_DEAD` (registry status DEAD), `BLOCK_TAMPERED` (lock missing but a registry line exists
+  for the slot).
+- The check runs **before** the original in the `load(SaveInfo)`, `load(string)` and `import` detours.
+  A block means the original is never called, so `execute` signal 2/3 is never armed and the menu simply
+  stays up. As defence in depth the same load gate is re-checked in `execute`.
+- Lock present but registry line missing = allowed with a warning until the Step 6.3 desync check
+  (a run started before the registry existed must stay loadable).
+- 0.5.1: the `GATE BLOCK` line printed one fixed reason string for both `BLOCK_DEAD` and
+  `BLOCK_TAMPERED` - replaced with a per-verdict `verdictReason()` so the log matches the verdict.
+
+### Owner decisions (2026-12-11)
+- Menu feedback is **LOG ONLY** for Step 4 (`GATE BLOCK` lines); a `ForgottenGUI::messageBox` is
+  deferred to Step 6.5.
+- Tests mark a run DEAD by hand-editing the registry - the real passport writer stays Step 7.
+- **Legacy sessions (no active run) are fully vanilla. This supersedes the Step 3 Q7 rule.** Manual
+  save / load / import and the pause-menu `showSave` / `showLoad` / `showImport` pass through,
+  `execute(SAVEGAME)` authorization (Q3) therefore applies only while a run is active, and the intro HUD
+  is suppressed.
+- An in-session legacy load (Esc-Load) is vetted and then **adopted** through the shared
+  `adoptLoadedSession()` helper - the same path the menu `execute` branch uses. Loading an ironman save
+  from a legacy session converts the session into that run.
+
+### Validation (traces/step4_loadgate.txt, step4_loadgate2.txt, step4_loadgate3.txt)
+- `BLOCK_DEAD` x9 and `BLOCK_TAMPERED` x6, each click repeated, all blocked with **zero** leaks: one
+  `loadGame` line in the whole session, the single allowed legacy load.
+- `ALLOW_LEGACY` and `ALLOW_RUN` behave exactly as designed; adoption happens inside the first
+  `execute` already (its `delay=0` line prints `run=1`).
+- 0.5.1 confirmation run: the legacy session is fully transparent (F5 saves pass, `showLoad` opens with
+  no block, no intro HUD), Esc-Load adoption works, and every `GATE BLOCK` line appears only after
+  `run=1`.
+- No SEH / crash lines in any run.
+- Build: zero warnings at /W4, 0.5.1 deployed SHA256 `B46186B3…682`, 113 664 B.
+
+### Reconfirmed and deferred
+- `SaveManager::updateAutoSave` log flood (~1 line per 10 ms, 5273 lines in a single run) -> level-gate
+  in Step 8; the tracer should log only when the timer actually resets.
+- `sm.currentGame` stays stale after `newGame` and after adoption; the gate never reads it.
+- Exit-to-desktop triggers no autosave and quit-to-menu is still unobserved -> Step 6 (R3).
+- Tracer RVAs wider than 4 GB keep appearing for MyGUI-dispatched callers - known, cosmetic.

@@ -1,4 +1,8 @@
-// Ironman gate (PLAN.md Step 3, D16): implementation.
+// Ironman gate (PLAN.md Step 3/4, D16): implementation.
+//
+// Step 4 addition: menu Load / Continue / Import (R5) - the load/import
+// detours run judgeMenuLoad() BEFORE the original (block = original not
+// called, the menu stays up); execute re-checks as defense in depth.
 //
 // 11 permanent hooks (one detour per address, D14):
 //   SaveManager::save, load(SaveInfo), load(string), saveGame, newGame,
@@ -132,6 +136,144 @@ std::string joinDir(const std::string& dir, const std::string& name)
     return dir + "\\" + name;
 }
 
+// ------------------------------------------------------------------ Step 4
+
+// Menu load verdict (R5). Blocking point = the load/import detours BEFORE
+// the original (original NOT called -> execute(2/3) never armed -> the menu
+// stays up); execute repeats the check as defense in depth.
+enum LoadVerdict
+{
+    LOAD_ALLOW_RUN = 0,     // valid lock, run not DEAD: run resumed
+    LOAD_ALLOW_LEGACY,      // no lock and no registry line: D17 legacy save
+    LOAD_BLOCK_DEAD,        // valid lock but the run is DEAD in the registry
+    LOAD_BLOCK_TAMPERED     // no lock, but a registry line exists for the slot
+};
+
+const char* verdictName(LoadVerdict v)
+{
+    switch (v)
+    {
+    case LOAD_ALLOW_RUN:     return "ALLOW_RUN";
+    case LOAD_ALLOW_LEGACY:  return "ALLOW_LEGACY";
+    case LOAD_BLOCK_DEAD:    return "BLOCK_DEAD";
+    case LOAD_BLOCK_TAMPERED: return "BLOCK_TAMPERED";
+    default:                 return "?";
+    }
+}
+
+// Lock must be pre-read by the caller (slot folder = location or
+// userSavePath + name). Lock valid + DEAD -> blocked; lock valid + ALIVE ->
+// allowed; lock valid + NOT_FOUND -> allowed (warning logged by the caller;
+// registry-deletion desync check = Step 6.3); lock missing + registry line
+// for the slot -> tampered (hand-deleted lock) -> blocked; neither ->
+// legacy (D17).
+LoadVerdict judgeMenuLoad(const ironman_passport::LockData& lock,
+                          const std::string& slot)
+{
+    if (lock.valid)
+    {
+        const ironman_passport::RunStatus st =
+            ironman_passport::runStatusByRunId(lock.runId);
+        if (st == ironman_passport::RUN_DEAD)
+            return LOAD_BLOCK_DEAD;
+        return LOAD_ALLOW_RUN; // ALIVE, or NOT_FOUND until 6.3
+    }
+    if (ironman_passport::runStatusBySlot(slot) != ironman_passport::RUN_NOT_FOUND)
+        return LOAD_BLOCK_TAMPERED;
+    return LOAD_ALLOW_LEGACY;
+}
+
+bool verdictBlocks(LoadVerdict v)
+{
+    return v == LOAD_BLOCK_DEAD || v == LOAD_BLOCK_TAMPERED;
+}
+
+// verdict-specific reason text for the GATE BLOCK lines.
+const char* verdictReason(LoadVerdict v)
+{
+    return v == LOAD_BLOCK_DEAD
+        ? "run is DEAD in the registry"
+        : "ironman.lock missing while its registry line still exists";
+}
+
+// Shared execute-level session start for signal 2/3: from the main menu AND
+// an in-session LEGACY load of another save (Esc-Load, owner 2026-12-11).
+// Vets the slot (R5), adopts the ironman run or stays legacy, moves to
+// LOADING. Returns false when blocked (signal/delay already zeroed).
+bool adoptLoadedSession(void* caller, SaveManager* self, int signal)
+{
+    const std::string slot = self->name;
+    std::string dir = self->location;
+    if (dir.empty())
+        dir = self->userSavePath;
+    const std::string slotDir = joinDir(dir, slot);
+    const ironman_passport::LockData lock = ironman_passport::readLock(slotDir);
+    const LoadVerdict verdict = judgeMenuLoad(lock, slot);
+    if (verdictBlocks(verdict))
+    {
+        self->signal = 0;
+        self->delay = 0;
+        klog::line(caller, "GATE BLOCK",
+            "execute(signal=%d) slot=\"%s\" blocked: verdict=%s (%s)",
+            signal, slot.c_str(), verdictName(verdict), verdictReason(verdict));
+        return false;
+    }
+    if (lock.valid)
+    {
+        // An ironman run: hand over its RunID.
+        s_runId = lock.runId;
+        s_slotName = slot;
+        s_createdUtc = lock.createdUtc;
+        s_passportWritten = true;
+        s_saveDir = slotDir;
+        klog::line(caller, "GATE",
+            "%s: ironman run resumed slot=%s run_id=%s",
+            signal == 2 ? "LOADGAME" : "IMPORTGAME",
+            slot.c_str(), s_runId.c_str());
+    }
+    else
+    {
+        // Legacy save: NOT adopted (D17) - vanilla session.
+        s_runId.clear();
+        s_slotName.clear();
+        s_createdUtc.clear();
+        s_passportWritten = false;
+        s_saveDir.clear();
+        klog::line(caller, "GATE",
+            "%s: legacy session (no ironman.lock in \"%s\"), not adopted",
+            signal == 2 ? "LOADGAME" : "IMPORTGAME",
+            slotDir.c_str());
+    }
+    s_saveAuthorized = false;
+    s_pendingFinalize = false;
+    s_state = STATE_LOADING;
+    return true;
+}
+
+// One GATE decision line per menu-load check. Feedback in the main menu is
+// log only for now (owner 2026-12-11); messageBox moves to Step 6 polish.
+bool checkMenuLoad(void* caller, const char* via, const std::string& dir,
+                   const std::string& slot)
+{
+    const std::string slotDir = joinDir(dir, slot);
+    const ironman_passport::LockData lock = ironman_passport::readLock(slotDir);
+    const LoadVerdict v = judgeMenuLoad(lock, slot);
+    if (verdictBlocks(v))
+    {
+        klog::line(caller, "GATE BLOCK",
+            "menu load via %s slot=\"%s\" blocked: verdict=%s (%s)",
+            via, slot.c_str(), verdictName(v), verdictReason(v));
+        return false;
+    }
+    klog::line(caller, "GATE", "menu load via %s slot=\"%s\" verdict=%s%s",
+        via, slot.c_str(), verdictName(v),
+        (v == LOAD_ALLOW_RUN && lock.valid
+         && ironman_passport::runStatusByRunId(lock.runId)
+            == ironman_passport::RUN_NOT_FOUND)
+            ? " (WARNING: no registry line for this run_id - allowed until 6.3)" : "");
+    return true;
+}
+
 // LOADING -> IN_SESSION: the original execute returned with the signal back
 // to 0 - the load/new-game pipeline has finished. May happen on the same
 // execute that started the session or on the completing (delay 1 -> 0) one.
@@ -162,8 +304,10 @@ void enterSession(void* caller)
     s_state = STATE_IN_SESSION;
     death_sensor::reset();
     // The intro HUD message is deferred (c_introHudDelayMs): the game's own
-    // location banner covers the HUD right after a session starts.
-    s_introHudAt = GetTickCount() + c_introHudDelayMs;
+    // location banner covers the HUD right after a session starts. Ironman
+    // runs only (owner 2026-12-11): a legacy session is vanilla.
+    if (!s_runId.empty())
+        s_introHudAt = GetTickCount() + c_introHudDelayMs;
     klog::line(caller, "GATE", "session active: state=IN_SESSION run=%d slot=\"%s\"",
         s_runId.empty() ? 0 : 1, s_slotName.c_str());
 }
@@ -191,7 +335,7 @@ void hook_save(SaveManager* self, const std::string& name, bool autosave)
 #if KENSHI_IRONMAN_TRACER
     TRACER_LOG("SaveManager::save", "name=\"%s\" autosave=%d", name.c_str(), autosave ? 1 : 0);
 #endif
-    if (s_state == STATE_IN_SESSION)
+    if (s_state == STATE_IN_SESSION && !s_runId.empty())
     {
         if (!autosave)
         {
@@ -202,22 +346,24 @@ void hook_save(SaveManager* self, const std::string& name, bool autosave)
             hud("Ironman: manual saves are blocked in this session.");
             return; // original NOT called: autoSaveTimer stays untouched
         }
-        if (!s_runId.empty())
-        {
-            // Periodic autosave / Step 5 timer / RE_Kenshi emergency save:
-            // redirect into the run's single slot (R1 / R3).
-            klog::line(_ReturnAddress(), "GATE",
-                "autosave redirected: \"%s\" -> slot \"%s\"", name.c_str(), s_slotName.c_str());
-            orig_save(self, s_slotName, true);
-        }
-        else
-        {
-            // Legacy session (Q7): vanilla pass-through, logged only.
-            klog::line(_ReturnAddress(), "GATE",
-                "legacy autosave passed through unchanged: \"%s\"", name.c_str());
-            orig_save(self, name, true);
-        }
+        // Periodic autosave / Step 5 timer / RE_Kenshi emergency save:
+        // redirect into the run's single slot (R1 / R3).
+        klog::line(_ReturnAddress(), "GATE",
+            "autosave redirected: \"%s\" -> slot \"%s\"", name.c_str(), s_slotName.c_str());
+        orig_save(self, s_slotName, true);
         s_saveAuthorized = true;
+        return;
+    }
+    if (s_state == STATE_IN_SESSION)
+    {
+        // LEGACY session (owner 2026-12-11): vanilla behaviour - manual AND
+        // automatic saves pass through unchanged, logged only. R2 applies
+        // only to sessions with an active ironman run.
+        klog::line(_ReturnAddress(), "GATE",
+            "legacy save passed through unchanged: \"%s\" autosave=%d",
+            name.c_str(), autosave ? 1 : 0);
+        orig_save(self, name, autosave);
+        s_saveAuthorized = true; // bookkeeping only (completion log below)
         return;
     }
     orig_save(self, name, autosave);
@@ -231,12 +377,22 @@ void hook_load_info(SaveManager* self, const SaveInfo& s, bool resetPos)
     TRACER_LOG("SaveManager::load(SaveInfo)", "name=\"%s\" location=\"%s\" resetPos=%d",
         s.name.c_str(), s.location.c_str(), resetPos ? 1 : 0);
 #endif
-    if (s_state == STATE_IN_SESSION)
+    if (s_state == STATE_IN_SESSION && !s_runId.empty())
     {
         klog::line(_ReturnAddress(), "GATE BLOCK",
             "load(SaveInfo \"%s\") blocked in session", s.name.c_str());
         hud("Ironman: loading is blocked during a session.");
         return;
+    }
+    // Step 4 (R5): menu Load / Continue AND legacy in-session loads pass the
+    // passport check first. Original NOT called on a block -> the menu stays
+    // (menu) / the running legacy session continues (in-session).
+    {
+        std::string dir = s.location;
+        if (dir.empty() && self)
+            dir = self->userSavePath;
+        if (!checkMenuLoad(_ReturnAddress(), "load(SaveInfo)", dir, s.name))
+            return;
     }
     orig_load_info(self, s, resetPos);
 }
@@ -248,13 +404,18 @@ void hook_load_name(SaveManager* self, const std::string& name)
 #if KENSHI_IRONMAN_TRACER
     TRACER_LOG("SaveManager::load(string)", "name=\"%s\"", name.c_str());
 #endif
-    if (s_state == STATE_IN_SESSION)
+    if (s_state == STATE_IN_SESSION && !s_runId.empty())
     {
         klog::line(_ReturnAddress(), "GATE BLOCK",
             "load(string \"%s\") blocked in session (F9)", name.c_str());
         hud("Ironman: loading is blocked during a session.");
         return;
     }
+    // Step 4 (R5): F9 / named loads from the menu or a legacy session pass
+    // the same passport check.
+    if (self && !checkMenuLoad(_ReturnAddress(), "load(string)",
+                               self->userSavePath, name))
+        return;
     orig_load_name(self, name);
 }
 
@@ -291,12 +452,21 @@ void hook_import(SaveManager* self, const SaveInfo& s, int flags)
     TRACER_LOG("SaveManager::import", "name=\"%s\" location=\"%s\" flags=0x%x",
         s.name.c_str(), s.location.c_str(), flags);
 #endif
-    if (s_state == STATE_IN_SESSION)
+    if (s_state == STATE_IN_SESSION && !s_runId.empty())
     {
         klog::line(_ReturnAddress(), "GATE BLOCK",
             "import(\"%s\") blocked in session", s.name.c_str());
         hud("Ironman: importing is blocked during a session.");
         return;
+    }
+    // Step 4 (R5): menu Import and legacy in-session imports pass the same
+    // passport check (signal 3).
+    {
+        std::string dir = s.location;
+        if (dir.empty() && self)
+            dir = self->userSavePath;
+        if (!checkMenuLoad(_ReturnAddress(), "import", dir, s.name))
+            return;
     }
     orig_import(self, s, flags);
 }
@@ -335,10 +505,11 @@ void hook_execute(SaveManager* self)
                 if (!s_runId.empty() && !s_slotName.empty())
                     self->name = s_slotName; // force the run slot (R1)
 
-                if (!s_saveAuthorized)
+                if (!s_saveAuthorized && !s_runId.empty())
                 {
                     // Q3: an execute(SAVEGAME) without a prior authorized
                     // save() is strictly blocked; the prefix logs callerRVA.
+                    // A LEGACY session (owner 2026-12-11) saves freely.
                     self->signal = 0;
                     self->delay = 0;
                     blocked = true;
@@ -347,15 +518,32 @@ void hook_execute(SaveManager* self)
                         nameBefore.c_str());
                     hud("Ironman: this save was not authorized.");
                 }
+                else if (s_runId.empty())
+                {
+                    klog::line(caller, "GATE",
+                        "legacy execute(SAVEGAME) name=\"%s\" allowed (no active run)",
+                        nameBefore.c_str());
+                }
             }
-            else // LOADGAME / IMPORTGAME not from the menu
+            else // LOADGAME / IMPORTGAME
             {
-                self->signal = 0;
-                self->delay = 0;
-                blocked = true;
-                klog::line(caller, "GATE BLOCK",
-                    "execute(signal=%d) load/import blocked in session", signalBefore);
-                hud("Ironman: loading is blocked during a session.");
+                if (s_runId.empty())
+                {
+                    // LEGACY session loading another save (Esc-Load menu):
+                    // vet the slot and adopt the new context (an ironman
+                    // save adopted here turns the session into a run).
+                    blocked = !adoptLoadedSession(caller, self, signalBefore);
+                }
+                else
+                {
+                    // Ironman run: no loading during a session (R2).
+                    self->signal = 0;
+                    self->delay = 0;
+                    blocked = true;
+                    klog::line(caller, "GATE BLOCK",
+                        "execute(signal=%d) load/import blocked in session", signalBefore);
+                    hud("Ironman: loading is blocked during a session.");
+                }
             }
         }
         else if (s_state == STATE_MAIN_MENU)
@@ -369,48 +557,15 @@ void hook_execute(SaveManager* self)
                 const bool fromMenu = (au && au->titleScreen != 0) || s_menuShown;
                 if (fromMenu)
                 {
-                    // Session start from the menu (Step 4 adds the passport /
-                    // DEAD check; here we only capture the context).
-                    const std::string slot = self->name;
-                    std::string dir = self->location;
-                    if (dir.empty())
-                        dir = self->userSavePath;
-                    const std::string slotDir = joinDir(dir, slot);
-                    const ironman_passport::LockData lock = ironman_passport::readLock(slotDir);
-                    if (lock.valid)
-                    {
-                        // An ironman run: hand over its RunID (R5 checks come in Step 4).
-                        s_runId = lock.runId;
-                        s_slotName = slot;
-                        s_createdUtc = lock.createdUtc;
-                        s_passportWritten = true;
-                        s_saveDir = slotDir;
-                        klog::line(caller, "GATE",
-                            "%s: ironman run resumed slot=%s run_id=%s",
-                            signalBefore == 2 ? "LOADGAME" : "IMPORTGAME",
-                            slot.c_str(), s_runId.c_str());
-                    }
-                    else
-                    {
-                        // Legacy save: NOT adopted (D17) - vanilla session.
-                        s_runId.clear();
-                        s_slotName.clear();
-                        s_createdUtc.clear();
-                        s_passportWritten = false;
-                        s_saveDir.clear();
-                        klog::line(caller, "GATE",
-                            "%s: legacy session (no ironman.lock in \"%s\"), not adopted",
-                            signalBefore == 2 ? "LOADGAME" : "IMPORTGAME",
-                            slotDir.c_str());
-                    }
-                    s_saveAuthorized = false;
-                    s_pendingFinalize = false;
-                    s_state = STATE_LOADING;
+                    // Session start from the menu. Step 4: the R5 passport
+                    // check first (the load/import detours already blocked
+                    // the request; this is defense in depth).
+                    blocked = !adoptLoadedSession(caller, self, signalBefore);
                 }
                 else
                 {
                     // Should not happen (in-game loads run in IN_SESSION and
-                    // were blocked there); defense in depth.
+                    // were handled there); defense in depth.
                     self->signal = 0;
                     self->delay = 0;
                     blocked = true;
@@ -441,7 +596,7 @@ void hook_execute(SaveManager* self)
             }
             else
             {
-                klog::line(caller, "GATE", "legacy autosave completed (no passport)");
+                klog::line(caller, "GATE", "legacy save completed (no passport)");
             }
         }
         return;
@@ -460,7 +615,7 @@ void hook_execute(SaveManager* self)
 void (*orig_showSave)(SaveManager*);
 void hook_showSave(SaveManager* self)
 {
-    if (s_state == STATE_IN_SESSION)
+    if (s_state == STATE_IN_SESSION && !s_runId.empty())
     {
         klog::line(_ReturnAddress(), "GATE BLOCK", "showSave blocked in session");
         hud("Ironman: manual saves are blocked in this session.");
@@ -475,7 +630,7 @@ void hook_showSave(SaveManager* self)
 void (*orig_showLoad)(SaveManager*);
 void hook_showLoad(SaveManager* self)
 {
-    if (s_state == STATE_IN_SESSION)
+    if (s_state == STATE_IN_SESSION && !s_runId.empty())
     {
         klog::line(_ReturnAddress(), "GATE BLOCK", "showLoad blocked in session");
         hud("Ironman: loading is blocked during a session.");
@@ -490,7 +645,7 @@ void hook_showLoad(SaveManager* self)
 void (*orig_showImport)(SaveManager*);
 void hook_showImport(SaveManager* self)
 {
-    if (s_state == STATE_IN_SESSION)
+    if (s_state == STATE_IN_SESSION && !s_runId.empty())
     {
         klog::line(_ReturnAddress(), "GATE BLOCK", "showImport blocked in session");
         hud("Ironman: importing is blocked during a session.");

@@ -126,6 +126,62 @@ std::string findValue(const std::string& content, const char* key)
     return std::string();
 }
 
+// Status field -> RunStatus (anything but "DEAD"/"ALIVE" counts as not
+// found: the writer only ever emits those two).
+ironman_passport::RunStatus parseStatus(const std::string& field)
+{
+    if (field == "DEAD")
+        return ironman_passport::RUN_DEAD;
+    if (field == "ALIVE")
+        return ironman_passport::RUN_ALIVE;
+    return ironman_passport::RUN_NOT_FOUND;
+}
+
+// Shared registry scan: returns the status of the FIRST line whose
+// matchIndex-th '|'-field equals value. matchIndex 0 = run_id, 2 = slot.
+ironman_passport::RunStatus runStatusLookup(int matchIndex, const std::string& value)
+{
+    if (value.empty())
+        return ironman_passport::RUN_NOT_FOUND;
+    const std::string regPath = registryPath();
+    if (regPath.empty())
+        return ironman_passport::RUN_NOT_FOUND;
+    std::string content;
+    if (!readFileToString(widen(regPath), content))
+        return ironman_passport::RUN_NOT_FOUND; // no registry file yet
+
+    size_t pos = 0;
+    while (pos < content.size())
+    {
+        const size_t eol = content.find('\n', pos);
+        const size_t lineEnd = (eol == std::string::npos) ? content.size() : eol;
+        std::string line = content.substr(pos, lineEnd - pos);
+        while (!line.empty() && line[line.size() - 1] == '\r')
+            line.erase(line.size() - 1);
+        pos = (eol == std::string::npos) ? content.size() : eol + 1;
+        if (line.empty())
+            continue;
+
+        // line = run_id|status|slot|created_utc|updated_utc
+        std::vector<std::string> fields;
+        fields.reserve(5);
+        size_t f = 0;
+        while (f <= line.size())
+        {
+            const size_t bar = line.find('|', f);
+            const size_t fEnd = (bar == std::string::npos) ? line.size() : bar;
+            fields.push_back(line.substr(f, fEnd - f));
+            if (bar == std::string::npos)
+                break;
+            f = bar + 1;
+        }
+        if (fields.size() >= 2 && matchIndex < (int)fields.size()
+            && fields[matchIndex] == value)
+            return parseStatus(fields[1]);
+    }
+    return ironman_passport::RUN_NOT_FOUND;
+}
+
 } // namespace
 
 std::string newRunId()
@@ -255,6 +311,16 @@ bool registerRun(const std::string& runId, const std::string& slot,
         merged += newLine + "\n";
 
     return writeFileAtomic(widen(regPath), merged);
+}
+
+ironman_passport::RunStatus runStatusByRunId(const std::string& runId)
+{
+    return runStatusLookup(0, runId);
+}
+
+ironman_passport::RunStatus runStatusBySlot(const std::string& slot)
+{
+    return runStatusLookup(2, slot);
 }
 
 } // namespace ironman_passport

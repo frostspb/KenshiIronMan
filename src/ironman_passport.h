@@ -50,4 +50,21 @@ namespace ironman_passport
     // is only set by Step 7). Creates %LOCALAPPDATA%\RE_Kenshi on demand.
     bool registerRun(const std::string& runId, const std::string& slot,
                      const std::string& createdUtc, const char* status);
+
+    // Step 4 load gate (R5): registry line lookups. The registry file is
+    // small, so it is re-read from disk on every query.
+    enum RunStatus
+    {
+        RUN_NOT_FOUND = 0, // no line matches (also: no/unknown status field)
+        RUN_ALIVE,         // status field == "ALIVE"
+        RUN_DEAD           // status field == "DEAD" (set by Step 7)
+    };
+
+    // Line lookup by run_id (field 0) - the normal path via ironman.lock.
+    RunStatus runStatusByRunId(const std::string& runId);
+
+    // Line lookup by slot folder name (field 2) - the tamper check for a
+    // slot whose ironman.lock was deleted by hand while its registry line
+    // still exists (Step 6.3 adds checksums on top of this).
+    RunStatus runStatusBySlot(const std::string& slot);
 }

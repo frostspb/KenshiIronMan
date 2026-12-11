@@ -11,8 +11,9 @@
 // Scope of Step 3: block IN-SESSION manual Save/Load/F5/F9/Import, redirect
 // autosaves into the run's slot, generate the RunID and write the passport
 // (ironman.lock + registry) after a completed autosave. Loads FROM THE MAIN
-// MENU stay untouched (Step 4 adds the passport / DEAD check on them).
-// Legacy sessions (a save without ironman.lock, D17) keep vanilla autosaves.
+// MENU are gated too (Step 4, R5): a load/import passes only with a valid
+// ironman.lock whose run is not DEAD in the registry. Legacy sessions
+// (a save without ironman.lock, D17) keep vanilla autosaves.
 
 namespace ironman_gate
 {

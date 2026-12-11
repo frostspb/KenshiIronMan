@@ -8,4 +8,13 @@
 // 0.4.1-gate: Step 3 fixes from traces/step3_gate{,2}.txt - NEWGAME from the
 // pause menu (IN_SESSION) allowed with a session reset, intro HUD message
 // deferred ~3.5 s past the location banner.
-#define KENSHI_IRONMAN_VERSION_STRING "0.4.1-gate"
+// 0.5.0-loadgate: Step 4 - R5 menu load gate: menu Load / Continue / Import
+// pass the passport check (valid ironman.lock + run not DEAD in the registry;
+// lock-less slot with a registry line = tampered -> blocked, otherwise
+// legacy D17); checked in the load/import detours and re-checked in execute.
+// 0.5.1-loadgate: Step 4 fixes from traces/step4_loadgate{,2}.txt - a LEGACY
+// session (no active run) is vanilla: intro HUD suppressed, manual
+// save/load/import and the pause-menu buttons pass through, an in-session
+// legacy load is vetted + adopted via adoptLoadedSession(); GATE BLOCK reason
+// text now matches the verdict.
+#define KENSHI_IRONMAN_VERSION_STRING "0.5.1-loadgate"
