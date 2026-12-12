@@ -65,16 +65,9 @@ int hook_loadGame(SaveManager* self, const std::string& location, const std::str
 // A8 SaveManager::execute() - the single operation pipeline
 // MOVED to ironman_gate.cpp.
 
-// A9 SaveManager::updateAutoSave() - logs only when autoSaveTimer is reset
-void (*orig_updateAutoSave)(SaveManager*);
-void hook_updateAutoSave(SaveManager* self)
-{
-    const float timerBefore = self ? self->autoSaveTimer : 0.0f;
-    orig_updateAutoSave(self);
-    if (self && self->autoSaveTimer != timerBefore)
-        TRACER_LOG("SaveManager::updateAutoSave", "autoSaveTimer %.3f -> %.3f (reset)",
-            timerBefore, self->autoSaveTimer);
-}
+// A9 SaveManager::updateAutoSave() MOVED to ironman_gate.cpp (Step 5: the
+// vanilla autosave timer is frozen in an ironman session; hook 12 of the
+// gate, tracer 20 -> 19). Its tracer log line lives on in the gate detour.
 
 // A10 menu opens: showSave / showLoad MOVED to ironman_gate.cpp.
 
@@ -281,8 +274,7 @@ bool install()
     // A10 showSave/showLoad: MOVED to ironman_gate.cpp (D16). Tracer keeps:
     failures += addOneHook("SaveManager::loadGame",
         (void*)KenshiLib::GetRealAddress(&SaveManager::loadGame), (void*)hook_loadGame, (void**)&orig_loadGame);
-    failures += addOneHook("SaveManager::updateAutoSave",
-        (void*)KenshiLib::GetRealAddress(&SaveManager::updateAutoSave), (void*)hook_updateAutoSave, (void**)&orig_updateAutoSave);
+    // SaveManager::updateAutoSave MOVED to ironman_gate.cpp (Step 5).
     failures += addOneHook("SaveManager::scanGames",
         (void*)KenshiLib::GetRealAddress(static_cast<int (SaveManager::*)(lektor<SaveInfo>&, bool)>(&SaveManager::scanGames)),
         (void*)hook_scanGames, (void**)&orig_scanGames);

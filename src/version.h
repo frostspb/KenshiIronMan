@@ -17,4 +17,9 @@
 // save/load/import and the pause-menu buttons pass through, an in-session
 // legacy load is vetted + adopted via adoptLoadedSession(); GATE BLOCK reason
 // text now matches the verdict.
-#define KENSHI_IRONMAN_VERSION_STRING "0.5.1-loadgate"
+// 0.6.0-autosave: Step 5 - periodic autosave timer in onGameTick (interval =
+// options->autosavetime clamped 1..60 min, fallback 10, options->autosave
+// IGNORED); SaveManager::updateAutoSave moved into the gate as hook 12: the
+// vanilla autosave timer is frozen in an ironman session; own timer calls
+// orig_save(slot, true) with s_saveAuthorized as the in-flight semaphore.
+#define KENSHI_IRONMAN_VERSION_STRING "0.6.0-autosave"

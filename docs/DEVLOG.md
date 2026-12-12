@@ -316,3 +316,54 @@ the Step 3 save-manager detours (gate 11 + tracer 20 + tick hub 1 = 32, one per 
 - `sm.currentGame` stays stale after `newGame` and after adoption; the gate never reads it.
 - Exit-to-desktop triggers no autosave and quit-to-menu is still unobserved -> Step 6 (R3).
 - Tracer RVAs wider than 4 GB keep appearing for MyGUI-dispatched callers - known, cosmetic.
+
+## Step 5 — Periodic autosave (0.6.0-autosave, 2026-12-12)
+
+R3's periodic half is now enforced by a plugin-owned timer: the run slot is refreshed at a fixed interval
+that is independent of the vanilla autosave settings, while the vanilla timer itself is frozen inside an
+Ironman session. No new module and no new addresses - the twelfth hook moved into the gate and the timer
+reuses the gate's private session state.
+
+### Vanilla timer frozen
+- `SaveManager::updateAutoSave` (0x47B6F0) moved from `tracer_hooks.cpp` into the gate as hook 12
+  (gate 12, tracer 19, tick hub 1 = 32 total; one detour per address, D14 kept).
+- In an Ironman session the original is **not** called, so the vanilla autosave timer never resets. Because
+  `updateAutoSave` fires every frame from the world tick, the freeze is logged exactly once per session via
+  the `s_vanillaTimerFrozen` one-shot flag.
+- Legacy sessions and the menu keep the vanilla behaviour (D17 / Q7). RE_Kenshi emergency saves are
+  unaffected - they arrive through `save(name, true)` and stay redirected into the run slot.
+
+### Own timer (inside `ironman_gate::onGameTick()`)
+- Interval = `options->autosavetime` (minutes, clamped 1..60; fallback 10 on an invalid / NaN value or a
+  null `options` pointer). `options->autosave` on/off is **ignored** by design - the gate requirement is
+  that the slot is refreshed regardless of the vanilla settings.
+- Armed in `enterSession()` and re-armed by the completing `execute` tick (delay 1 -> 0) of the previous
+  save, like vanilla.
+- Fire conditions: `IN_SESSION`, non-empty `runId` + slot, `!s_saveAuthorized` (in-flight semaphore),
+  `SaveFileSystem` neither `busy()` nor `SAVING`, and the world not paused (`ou->paused` or
+  `gui->isPaused()`).
+- Fire = `orig_save(sm, slot, true)` called **directly** (not through the save detour) with
+  `s_saveAuthorized` set by us; the timer is disarmed before the call and re-armed only on completion, so
+  fires cannot accumulate.
+- While paused the elapsed timer simply waits and fires on the first unpaused, idle tick (vanilla
+  `pauseAutoSaveTimer` semantics).
+- Build clean (zero warnings, /W4, v100 x64); deployed SHA256
+  `961C6CDC15144B651EE2AE90629A6916A46A808DBC63F86DF13A63DF96B9CF4C`, 114 176 B.
+
+### Validation (traces/step5_autosave.txt, 373 s session, NEWGAME, run_id `C3507D20-…`)
+- **A PASS** - 4 fires at exactly `interval=60s`, each followed by `saveGame` into the single slot
+  `Ironman-20261212-134343`, `autosave completed` and an idempotent passport rewrite (lock + registry
+  ALIVE). No `autosave0/1/2` writes.
+- **B PASS** - exactly one "vanilla autosave timer frozen" line and zero `updateAutoSave` tracer lines:
+  the Step 4 log flood is gone.
+- **C PASS** - a 128 s Esc pause suppressed the expected ticks and produced a single catch-up fire right
+  after unpause (152.9 s after the previous fire - the intended signature, not drift).
+- **D PASS** - one manual-save block (F5 "quicksave"), no leaks, no unauthorized `execute(SAVEGAME)`, no
+  back-to-back fires.
+- **E clean** - 0 SEH / crash lines, sensor verdict `OK` throughout, 14 polls, roster 1/1/0/0.
+
+### Deferred to Step 8
+- Add a "periodic autosave deferred (paused/busy)" debug line so scenario C is verifiable directly instead
+  of via snapshot arithmetic.
+- Echo the effective interval plus the clamp path once at arming time so it can be cross-checked against
+  `settings.cfg`.

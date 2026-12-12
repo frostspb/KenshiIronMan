@@ -4,7 +4,13 @@
 // detours run judgeMenuLoad() BEFORE the original (block = original not
 // called, the menu stays up); execute re-checks as defense in depth.
 //
-// 11 permanent hooks (one detour per address, D14):
+// Step 5 addition (0.6.0-autosave): periodic autosave timer. The 12th hook
+// SaveManager::updateAutoSave moved here from src/tracer_hooks.cpp (tracer
+// 20 -> 19, gate 11 -> 12, hub 1 = 32 total, D14 kept): in an ironman
+// session the original is NOT called (vanilla timer frozen, one log line on
+// the transition); own timer in onGameTick() calls orig_save(slot, true).
+//
+// 12 permanent hooks (one detour per address, D14):
 //   SaveManager::save, load(SaveInfo), load(string), saveGame, newGame,
 //   import, execute, showSave, showLoad, showImport, TitleScreen::_NV_show.
 // The first 10 moved from src/tracer_hooks.cpp; their tracer log lines stay
@@ -42,7 +48,9 @@
 #include <kenshi/SaveFileSystem.h>
 #include <kenshi/GameWorld.h>
 #include <kenshi/KingOfRenderThread.h>
+#include <kenshi/OptionsHolder.h>
 #include <kenshi/gui/TitleScreen.h>
+#include <kenshi/gui/ForgottenGUI.h>
 #pragma warning(pop)
 
 #ifndef WIN32_LEAN_AND_MEAN
@@ -107,6 +115,14 @@ DWORD s_lastHudTick = 0;
 // banner (which the game draws on session start) does not cover it. Zero = none pending.
 DWORD s_introHudAt = 0;
 
+// Step 5: periodic autosave timer (own timer, R3). Zero = disarmed (menu,
+// legacy session, or a save in flight - re-armed by the completing tick).
+DWORD s_nextAutoSaveAt = 0;
+DWORD s_timerIntervalMs = 0;
+// One-shot log flag: "vanilla autosave timer frozen" (updateAutoSave fires
+// every frame; the line must appear once per ironman session).
+bool s_vanillaTimerFrozen = false;
+
 const DWORD c_hudThrottleMs    = 1500;
 const DWORD c_introHudDelayMs  = 3500;
 const DWORD c_finalizeTimeoutMs = 30000;
@@ -134,6 +150,39 @@ std::string joinDir(const std::string& dir, const std::string& name)
     if (last == '\\' || last == '/')
         return dir + name;
     return dir + "\\" + name;
+}
+
+// ------------------------------------------------------------------ Step 5
+
+// Interval = options->autosavetime (minutes), clamped to 1..60; fallback
+// 10 min when options is unavailable or the value is invalid (a NaN also
+// fails both comparisons). options->autosave on/off is IGNORED by design:
+// the gate requirement is that the timer works regardless of the vanilla
+// autosave settings.
+DWORD autoSaveIntervalMs()
+{
+    float minutes = 10.0f;
+    if (options != 0)
+        minutes = options->autosavetime;
+    if (!(minutes >= 1.0f && minutes <= 60.0f))
+        minutes = 10.0f;
+    return static_cast<DWORD>(minutes * 60000.0f);
+}
+
+// (Re-)arms the periodic autosave timer from now (like vanilla, which
+// restarts its timer on session start and after every completed save).
+void armAutoSaveTimer()
+{
+    s_timerIntervalMs = autoSaveIntervalMs();
+    s_nextAutoSaveAt = GetTickCount() + s_timerIntervalMs;
+}
+
+// Clears the Step 5 context (timer disarmed, freeze line re-armed).
+void resetAutoSaveContext()
+{
+    s_nextAutoSaveAt = 0;
+    s_timerIntervalMs = 0;
+    s_vanillaTimerFrozen = false;
 }
 
 // ------------------------------------------------------------------ Step 4
@@ -246,6 +295,7 @@ bool adoptLoadedSession(void* caller, SaveManager* self, int signal)
     }
     s_saveAuthorized = false;
     s_pendingFinalize = false;
+    resetAutoSaveContext();
     s_state = STATE_LOADING;
     return true;
 }
@@ -291,6 +341,7 @@ void startNewRun(void* caller, bool fromPauseMenu)
     s_pendingFinalize = false;
     s_introHudAt = 0;
     s_saveDir.clear();
+    resetAutoSaveContext();
     s_state = STATE_LOADING;
     death_sensor::reset();
     klog::line(caller, "GATE",
@@ -303,11 +354,19 @@ void enterSession(void* caller)
 {
     s_state = STATE_IN_SESSION;
     death_sensor::reset();
+    resetAutoSaveContext();
     // The intro HUD message is deferred (c_introHudDelayMs): the game's own
     // location banner covers the HUD right after a session starts. Ironman
-    // runs only (owner 2026-12-11): a legacy session is vanilla.
+    // runs only (owner 2026-12-11): a legacy session is vanilla. The Step 5
+    // periodic autosave timer is armed here as well (run only).
     if (!s_runId.empty())
+    {
         s_introHudAt = GetTickCount() + c_introHudDelayMs;
+        armAutoSaveTimer();
+        klog::line(caller, "GATE",
+            "periodic autosave timer armed: interval=%us",
+            (unsigned)(s_timerIntervalMs / 1000));
+    }
     klog::line(caller, "GATE", "session active: state=IN_SESSION run=%d slot=\"%s\"",
         s_runId.empty() ? 0 : 1, s_slotName.c_str());
 }
@@ -323,6 +382,7 @@ void resetSession()
     s_pendingFinalize = false;
     s_introHudAt = 0;
     s_saveDir.clear();
+    resetAutoSaveContext();
     death_sensor::reset();
 }
 
@@ -590,6 +650,7 @@ void hook_execute(SaveManager* self)
             {
                 s_pendingFinalize = true;
                 s_finalizeSince = GetTickCount();
+                armAutoSaveTimer(); // Step 5: restart after a completed save
                 klog::line(caller, "GATE",
                     "autosave completed in slot \"%s\": passport write pending",
                     s_slotName.c_str());
@@ -608,6 +669,34 @@ void hook_execute(SaveManager* self)
     orig_execute(self);
     if (self && s_state == STATE_LOADING && self->signal == 0)
         enterSession(_ReturnAddress());
+}
+
+// SaveManager::updateAutoSave (Step 5, hook 12, moved from tracer_hooks):
+// in an ironman session the original is NOT called - the vanilla autosave
+// timer stays frozen (R3 is served by our own timer in onGameTick).
+// updateAutoSave fires every frame from the world tick, so the freeze line
+// is logged once per ironman session. Legacy session / menu: vanilla (D17).
+// RE_Kenshi emergency saves are unaffected (they arrive via save(name,true)).
+void (*orig_updateAutoSave)(SaveManager*);
+void hook_updateAutoSave(SaveManager* self)
+{
+    if (s_state == STATE_IN_SESSION && !s_runId.empty())
+    {
+        if (!s_vanillaTimerFrozen)
+        {
+            s_vanillaTimerFrozen = true;
+            klog::line(_ReturnAddress(), "GATE",
+                "vanilla autosave timer frozen for the ironman run");
+        }
+        return; // original NOT called
+    }
+    const float timerBefore = self ? self->autoSaveTimer : 0.0f;
+    orig_updateAutoSave(self);
+#if KENSHI_IRONMAN_TRACER
+    if (self && self->autoSaveTimer != timerBefore)
+        TRACER_LOG("SaveManager::updateAutoSave", "autoSaveTimer %.3f -> %.3f (reset)",
+            timerBefore, self->autoSaveTimer);
+#endif
 }
 
 // Menu opens: blocked in-session (the original is not called, so the game
@@ -706,6 +795,44 @@ void onGameTick()
         }
     }
 
+    // ------------------------------------------------------------------
+    // Step 5: periodic autosave timer (R3). Armed in enterSession() and by
+    // the completing tick of the previous save. Fires only in an ironman
+    // session (legacy sessions keep vanilla autosaves, D17/Q7). While the
+    // game is paused the shot is simply deferred (the vanilla timer behaves
+    // the same, pauseAutoSaveTimer 0x11C): the elapsed timer fires on the
+    // first unpaused, idle tick.
+    if (s_nextAutoSaveAt != 0 && s_state == STATE_IN_SESSION
+        && !s_runId.empty() && !s_slotName.empty()
+        && GetTickCount() >= s_nextAutoSaveAt && !s_saveAuthorized)
+    {
+        bool paused = false;
+        GameWorld* gw = ou;
+        if (gw != 0)
+            paused = (gw->paused != 0);
+        if (!paused && gui != 0)
+            paused = gui->isPaused();
+
+        SaveFileSystem* sfs = SaveFileSystem::getSingleton();
+        const bool busy = sfs ? sfs->busy() : false;
+        const bool saving = sfs ? (sfs->state == SaveFileSystem::SAVING) : false;
+
+        SaveManager* sm = SaveManager::getSingleton();
+        if (!paused && !busy && !saving && sm != 0)
+        {
+            // Disarm until the completing execute tick re-arms the timer:
+            // s_saveAuthorized doubles as the "save in flight" semaphore.
+            s_nextAutoSaveAt = 0;
+            klog::line(0, "GATE", "periodic autosave fired (interval=%us)",
+                (unsigned)(s_timerIntervalMs / 1000));
+            // orig_save, NOT hook_save: the name is already the slot and we
+            // authorize the save ourselves (the gate's save detour would
+            // re-redirect and log it as an external autosave).
+            orig_save(sm, s_slotName, true);
+            s_saveAuthorized = true;
+        }
+    }
+
     if (!s_pendingFinalize)
         return;
 
@@ -793,6 +920,8 @@ bool install()
         (void*)KenshiLib::GetRealAddress(&SaveManager::showImport), (void*)hook_showImport, (void**)&orig_showImport);
     failures += addOneHook("TitleScreen::_NV_show",
         (void*)KenshiLib::GetRealAddress(&TitleScreen::_NV_show), (void*)hook_title_show, (void**)&orig_title_show);
+    failures += addOneHook("SaveManager::updateAutoSave",
+        (void*)KenshiLib::GetRealAddress(&SaveManager::updateAutoSave), (void*)hook_updateAutoSave, (void**)&orig_updateAutoSave);
 
     return failures == 0;
 }

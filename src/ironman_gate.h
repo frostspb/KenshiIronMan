@@ -1,6 +1,6 @@
 #pragma once
 
-// Ironman gate (PLAN.md Step 3, D16): the session state machine and the 11
+// Ironman gate (PLAN.md Steps 3-5, D16): the session state machine and the 12
 // permanent save/load hooks.
 //
 //   MAIN_MENU --(execute signal 2/3 from the menu, signal 4 always)--> LOADING
@@ -17,15 +17,16 @@
 
 namespace ironman_gate
 {
-    // Installs the 11 permanent hooks. Called from startPlugin() AFTER the
+    // Installs the 12 permanent hooks. Called from startPlugin() AFTER the
     // tick hub and only on a supported Kenshi version. One detour per
     // address, forever (D14): the 10 hooks moved here from tracer_hooks.cpp
-    // + the new SaveManager::showImport.
+    // + the new SaveManager::showImport + SaveManager::updateAutoSave (Step 5).
     bool install();
 
     // Called by the tick hub after death_sensor::onGameTick(). Finalizes the
     // passport while a save has just completed and SaveFileSystem is idle
-    // (30 s timeout). No-op otherwise (also no-op in the main menu: the
+    // (30 s timeout). Step 5: also fires the periodic autosave timer
+    // (ironman runs only). No-op otherwise (also no-op in the main menu: the
     // world tick is pulse-dead there).
     void onGameTick();
 }
