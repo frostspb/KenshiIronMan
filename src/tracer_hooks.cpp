@@ -90,14 +90,9 @@ int hook_scanGamesLoc(SaveManager* self, const std::string& location, lektor<Sav
 
 // ---------------------------------------------------------------- B. Lifecycle
 
-// B1-B3 Title screen buttons (exit / continue / load)
-void (*orig_title_exitGame)(TitleScreen*, MyGUI::Widget*);
-void hook_title_exitGame(TitleScreen* self, MyGUI::Widget* sender)
-{
-    TRACER_LOG("TitleScreen::exitGame", "sender=%p", (void*)sender);
-    orig_title_exitGame(self, sender);
-}
-
+// B1 TitleScreen::exitGame MOVED to ironman_gate.cpp (Step 6.1a quit-path
+// discovery, logged as a GATE QUIT line there).
+// B2/B3 title buttons (continue / load)
 void (*orig_title_continueGame)(TitleScreen*, MyGUI::Widget*);
 void hook_title_continueGame(TitleScreen* self, MyGUI::Widget* sender)
 {
@@ -147,13 +142,8 @@ void hook_clearDestroy(GameWorld* self)
     orig_clearDestroy(self);
 }
 
-// B9 ForgottenGUI::shutDown
-void (*orig_guiShutDown)(ForgottenGUI*);
-void hook_guiShutDown(ForgottenGUI* self)
-{
-    TRACER_LOG("ForgottenGUI::shutDown", "this=%p", (void*)self);
-    orig_guiShutDown(self);
-}
+// B9 ForgottenGUI::shutDown MOVED to ironman_gate.cpp (Step 6.1b: it is the
+// last hook on every exit path and now carries Save & Quit).
 
 // B10 PlayerInterface::clearAndReset
 void (*orig_playerClearReset)(PlayerInterface*);
@@ -283,8 +273,7 @@ bool install()
         (void*)hook_scanGamesLoc, (void**)&orig_scanGamesLoc);
 
     // B: lifecycle
-    failures += addOneHook("TitleScreen::exitGame",
-        (void*)KenshiLib::GetRealAddress(&TitleScreen::exitGame), (void*)hook_title_exitGame, (void**)&orig_title_exitGame);
+    // TitleScreen::exitGame MOVED to ironman_gate.cpp (Step 6.1a).
     failures += addOneHook("TitleScreen::continueGame",
         (void*)KenshiLib::GetRealAddress(&TitleScreen::continueGame), (void*)hook_title_continueGame, (void**)&orig_title_continueGame);
     failures += addOneHook("TitleScreen::loadGame",
@@ -297,8 +286,7 @@ bool install()
         (void*)KenshiLib::GetRealAddress(&GameWorld::resetGame), (void*)hook_resetGame, (void**)&orig_resetGame);
     failures += addOneHook("GameWorld::_clearAndDestroyGameWorldStuff",
         (void*)KenshiLib::GetRealAddress(&GameWorld::_clearAndDestroyGameWorldStuff), (void*)hook_clearDestroy, (void**)&orig_clearDestroy);
-    failures += addOneHook("ForgottenGUI::shutDown",
-        (void*)KenshiLib::GetRealAddress(&ForgottenGUI::shutDown), (void*)hook_guiShutDown, (void**)&orig_guiShutDown);
+    // ForgottenGUI::shutDown MOVED to ironman_gate.cpp (Step 6.1b).
     failures += addOneHook("PlayerInterface::clearAndReset",
         (void*)KenshiLib::GetRealAddress(&PlayerInterface::clearAndReset), (void*)hook_playerClearReset, (void**)&orig_playerClearReset);
     failures += addOneHook("GameWorld::loadAllPlatoons",

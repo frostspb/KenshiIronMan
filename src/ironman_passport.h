@@ -5,7 +5,13 @@
 //
 //   <save folder>\ironman.lock     key=value: version / run_id / slot / created_utc
 //   %LOCALAPPDATA%\RE_Kenshi\ironman_registry.dat
-//                                  one line per run: run_id|status|slot|created_utc|updated_utc
+//                                  one line per run: run_id|status|slot|created_utc|updated_utc|checksum
+//                                  (Step 6.3: checksum = salted FNV-1a-64 of the
+//                                  five fields, salt kept in ironman.salt next
+//                                  to the registry; a bad-checksum line is
+//                                  ignored by the lookups)
+//   %LOCALAPPDATA%\RE_Kenshi\ironman.salt
+//                                  64 hex chars, created once on first use
 //
 // All writes are atomic (tmp file -> FlushFileBuffers -> MoveFileExW with
 // REPLACE_EXISTING | WRITE_THROUGH), so a crash mid-write can never leave a
@@ -65,6 +71,14 @@ namespace ironman_passport
 
     // Line lookup by slot folder name (field 2) - the tamper check for a
     // slot whose ironman.lock was deleted by hand while its registry line
-    // still exists (Step 6.3 adds checksums on top of this).
+    // still exists (Step 6.3 adds checksums on top of this). Checksum-failed
+    // lines are ignored here (they read RUN_NOT_FOUND).
     RunStatus runStatusBySlot(const std::string& slot);
+
+    // Step 6.3 fix (2026-12-12): checksum-IGNORING existence check - true
+    // when ANY registry line carries this slot, including lines whose
+    // checksum failed (salt regenerated, hand edit, pre-6.3 5-field line).
+    // Used by the gate's no-lock branch so a deleted ironman.lock cannot
+    // launder a slot the registry still remembers into a legacy save.
+    bool slotRegistered(const std::string& slot);
 }

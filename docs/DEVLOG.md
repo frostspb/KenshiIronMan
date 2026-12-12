@@ -367,3 +367,75 @@ reuses the gate's private session state.
   of via snapshot arithmetic.
 - Echo the effective interval plus the clamp path once at arming time so it can be cross-checked against
   `settings.cfg`.
+
+## Step 6 — Save & Quit (2026-12-12)
+
+**Goal.** Autosave on exit (R3): quitting to Windows from an active ironman run writes the run slot
+BEFORE the engine tears the world down, then lets the vanilla exit chain proceed. Plus the supporting
+substeps: readable slot name (6.2), salted registry checksums (6.3), roster-gated intro HUD (6.4),
+blocked-load feedback via an own MyGUI modal (6.5).
+
+**Root causes of the 0.7.0-0.7.8 dead ends (traces/step6_078_stack.txt).**
+1. The process does NOT run the game dir's `kenshi_x64.exe` (1.0.68): under RE_Kenshi it runs
+   `RE_Kenshi\Kenshi_x64.exe` ("Kenshi 1.0.65 - x64 (Newland)", PE TimeDateStamp 0x65D604D7,
+   SizeOfImage 0x232C000, an incremental-link build whose calls go through 5-byte `jmp` thunks).
+   Every earlier "static analysis of the exe" examined the wrong file; the traced caller RVAs were
+   correct all along.
+2. `ForgottenGUI::shutDown` is a CRT `atexit` handler running AFTER `main()` returned - the save
+   pipeline is already destroyed there (any save attempt faults 0xC0000005). A save is only safe
+   on a live world tick (the tick runs while paused).
+3. The traced stacks (CaptureStackBackTrace, module+offset per frame) revealed the real chain:
+   Esc menu Quit -> pause-menu `confirmExit` 0x913730 (messageBox btn 6, "Are you sure you want
+   to exit?") -> "Yes" (id 2) -> pause-menu `onExitConfirmed(int)` RVA 0x913050 sets the engine quit
+   flag (byte RVA 0x2132408) + HUD "Exiting...." -> the next Ogre frame callback 0x82AAF0 tears the
+   world down (waits while `sfs->state > 0`, `SaveFileSystem::cleanup(full=1)` at 0x82AC18) ->
+   `main()` returns -> `exit()` -> atexit `shutDown` -> `clearGUI`. Kenshi has NO quit-to-menu:
+   every exit goes straight to Windows.
+
+**Design (0.7.9, implemented).** Hook 18 = `onExitConfirmed` at raw RVA 0x913050, verified at install
+by `quitConfirmAddress()`: module identity (PE TimeDateStamp + SizeOfImage), `.pdata` function-start
+bounds and three in-memory byte signatures; on mismatch -> ErrorLog, Save & Quit disabled, vanilla quit.
+Flow with IN_SESSION + run + roster: the confirmation is CONSUMED (engine quit flag stays 0) ->
+`QUIT_ARMED` -> on the next world tick the run save is issued (`orig_save(sm, slot, true)` + the
+passport finalizer, exactly like the periodic autosave) -> `QUIT_SAVING` (waits for the finalizer,
+timeout 45 s > finalize 30 s) -> `QUIT_QUITTING`: guarded re-issue of the original call (or the quit
+flag byte written directly as a fallback) -> the engine quits on its next frame like vanilla. Menu
+loads, legacy sessions and an empty roster (character creation) pass through to vanilla; repeated
+confirmations in flight are consumed.
+
+**0.7.10 (owner decision).** The exit save runs with the game PAUSED (the vanilla pause-menu save
+state) - the world must not run unattended during the save. The 0.7.5/0.7.6 unpause machinery
+(`GameWorld::userPause(false)` + `getPausePanel()->removeWidgetModal/setVisible`) was removed as
+dead code: the 0.9 root-cause analysis proved the 0.7.4/0.7.5 fault was the save running at
+`shutDown`, not the paused state itself.
+
+**Substeps.**
+- 6.2 Slot name `ensureRunSlotNamed()`: `Ironman-<leader displayName>` fixed at the FIRST save of the
+  run, never renamed after. Sanitized to PURE ASCII (UTF-8 -> UTF-16 -> Latin transliteration +
+  `[A-Za-z0-9_-]` filter, 24-char cap, timestamp fallback): the engine save slots must be ASCII - a
+  CP1251 name is accepted by `saveGame` but the SaveFileSystem worker hangs in SAVING forever and the
+  folder is never created (traces/step6_cyrillic_fail.txt).
+- 6.3 Registry hardening: 6th field = hex FNV-1a-64(salt + "|" + 5 fields), salt = 64 hex chars in
+  `%LOCALAPPDATA%\RE_Kenshi\ironman.salt`. A bad checksum reads as NOT_FOUND; new verdict
+  BLOCK_REGISTRY (valid lock + no valid registry record = desync -> blocked). `slotRegistered()`
+  closes the lock-deletion laundering hole (salt regeneration cannot re-legitimize a tampered line).
+- 6.4 Intro HUD additionally requires the first roster row -> fires only after character creation.
+- 6.5 Own modal MyGUI window (Kenshi_WindowCX + Kenshi_TextboxPaintedText + Kenshi_Button1,
+  InputManager add/removeWidgetModal) for BLOCK_DEAD / BLOCK_TAMPERED / BLOCK_REGISTRY: the engine
+  `ForgottenGUI::messageBox` is a crashing DEBUG stub (btn=0 A/B/C buttons); the engine itself calls
+  it with btn=6. Widgets are created/destroyed ONLY on the idle execute tick, never inside a click
+  dispatch (0.7.1 crash lesson), and only via `Gui::destroyWidget`.
+
+**Validation (0.7.9 in-game, traces/step6_079_quit.txt + step6_079_load.txt; block scenarios in
+traces/step6_final.txt).**
+- Quit path PASS: native "saved successfully" HUD, slot folder created with `quick.save` +
+  `ironman.lock` during the exit (< 60 s, before the first periodic autosave), clean engine exit,
+  no crash, no unsaved-run warning.
+- Reload PASS: menu Load of the slot -> `ALLOW_RUN`, session resumed after a full restart.
+- Load blocking PASS (earlier run, step6_final.txt): lock deletion -> `BLOCK_TAMPERED`, MyGUI modal
+  with an OK button, no `loadGame` call.
+- 0.7.10 (paused exit save): code change verified by a clean zero-warning build + deploy only;
+  recommend one scenario-A smoke test on the next session.
+
+**Build.** 0.7.10-savequit, zero warnings (/W4, v100 x64), deployed SHA256
+`E9B0BD1FE20890A424AD9F3E2F6B50016A1E491437D6F5BDC5592765201A2C95`, 146 944 B.

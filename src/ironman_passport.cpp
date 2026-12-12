@@ -24,8 +24,9 @@ namespace ironman_passport {
 
 namespace {
 
-// Paths and lock content are plain ASCII (GUID hex, digits, '-'); a naive
-// widen is sufficient and avoids any code-page dependency.
+// Paths and lock content are plain ASCII (GUID hex, digits, '-'; slot names
+// are transliterated to ASCII by ensureRunSlotNamed since Step 6.2b), so a
+// naive widen is sufficient and avoids any code-page dependency.
 std::wstring widen(const std::string& s)
 {
     std::wstring w;
@@ -137,6 +138,94 @@ ironman_passport::RunStatus parseStatus(const std::string& field)
     return ironman_passport::RUN_NOT_FOUND;
 }
 
+// --- Step 6.3: salted FNV-1a-64 registry checksum -----------------------
+// A registry line gains a 6th field: hex(FNV-1a-64(salt + "|" + the five
+// '|' fields)). The salt (64 hex chars) lives in ironman.salt next to the
+// registry and is created on first use. A line with a missing/mismatching
+// checksum (hand-edited status, replaced registry, pre-6.3 5-field line) is
+// IGNORED by the lookups -> its run reads NOT_FOUND -> a slot holding a
+// valid ironman.lock then loads as BLOCK_TAMPERED (registry-deletion desync
+// check, PLAN.md 6.3). Threat model: casual text-editor editing, not a
+// reversing attacker (owner's choice: salted FNV over HMAC, 2026-12-12).
+
+std::string trimEol(std::string s)
+{
+    while (!s.empty() && (s[s.size() - 1] == '\r' || s[s.size() - 1] == '\n'
+        || s[s.size() - 1] == ' '))
+        s.erase(s.size() - 1);
+    return s;
+}
+
+std::string saltFilePath()
+{
+    wchar_t appData[MAX_PATH];
+    const DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", appData, MAX_PATH);
+    if (n == 0 || n >= MAX_PATH)
+        return std::string();
+    return narrow(appData) + "\\RE_Kenshi\\ironman.salt";
+}
+
+// Reads (or creates once) the salt file. Two GUIDs = 64 hex chars.
+std::string getOrCreateSalt()
+{
+    const std::string path = saltFilePath();
+    if (path.empty())
+        return std::string();
+    std::string salt;
+    if (readFileToString(widen(path), salt))
+    {
+        salt = trimEol(salt);
+        if (!salt.empty())
+            return salt;
+    }
+    const std::string fresh = newRunId() + newRunId();
+    const size_t slash = path.rfind('\\');
+    if (slash != std::string::npos)
+        CreateDirectoryW(widen(path.substr(0, slash)).c_str(), NULL);
+    writeFileAtomic(widen(path), fresh + "\n");
+    return fresh;
+}
+
+unsigned __int64 fnv1a64(const std::string& s)
+{
+    unsigned __int64 h = 14695981039346656037ULL; // FNV-1a 64 offset basis
+    for (size_t i = 0; i < s.size(); ++i)
+    {
+        h ^= (unsigned char)s[i];
+        h *= 1099511628211ULL; // FNV-1a 64 prime
+    }
+    return h;
+}
+
+// Checksum of the five '|'-separated fields, salted; empty when no salt
+// exists (broken environment) - the writer then emits a legacy 5-field line.
+std::string registryChecksum(const std::string& salt, const std::string& line5)
+{
+    if (salt.empty())
+        return std::string();
+    char buf[32];
+    _snprintf_s(buf, sizeof(buf), _TRUNCATE, "%016I64X",
+        fnv1a64(salt + "|" + line5));
+    return std::string(buf);
+}
+
+// Splits a registry line into its '|'-fields (no empty trailing field).
+void splitFields(const std::string& line, std::vector<std::string>& fields)
+{
+    fields.clear();
+    fields.reserve(6);
+    size_t f = 0;
+    while (f <= line.size())
+    {
+        const size_t bar = line.find('|', f);
+        const size_t fEnd = (bar == std::string::npos) ? line.size() : bar;
+        fields.push_back(line.substr(f, fEnd - f));
+        if (bar == std::string::npos)
+            break;
+        f = bar + 1;
+    }
+}
+
 // Shared registry scan: returns the status of the FIRST line whose
 // matchIndex-th '|'-field equals value. matchIndex 0 = run_id, 2 = slot.
 ironman_passport::RunStatus runStatusLookup(int matchIndex, const std::string& value)
@@ -162,22 +251,32 @@ ironman_passport::RunStatus runStatusLookup(int matchIndex, const std::string& v
         if (line.empty())
             continue;
 
-        // line = run_id|status|slot|created_utc|updated_utc
+        // line = run_id|status|slot|created_utc|updated_utc[|checksum]
         std::vector<std::string> fields;
-        fields.reserve(5);
-        size_t f = 0;
-        while (f <= line.size())
-        {
-            const size_t bar = line.find('|', f);
-            const size_t fEnd = (bar == std::string::npos) ? line.size() : bar;
-            fields.push_back(line.substr(f, fEnd - f));
-            if (bar == std::string::npos)
-                break;
-            f = bar + 1;
-        }
+        splitFields(line, fields);
         if (fields.size() >= 2 && matchIndex < (int)fields.size()
             && fields[matchIndex] == value)
-            return parseStatus(fields[1]);
+        {
+            // Step 6.3 checksum gate: a line without a valid checksum is
+            // ignored (hand-edited / replaced / pre-6.3 5-field line). Only
+            // a salt-less environment (no LOCALAPPDATA) accepts 5-field lines.
+            const std::string salt = getOrCreateSalt();
+            bool lineOk = false;
+            if (fields.size() >= 6 && !fields[5].empty())
+            {
+                const std::string line5 = fields[0] + "|" + fields[1] + "|"
+                    + fields[2] + "|" + fields[3] + "|" + fields[4];
+                lineOk = !salt.empty()
+                    && fields[5] == registryChecksum(salt, line5);
+            }
+            else
+            {
+                lineOk = salt.empty();
+            }
+            if (lineOk)
+                return parseStatus(fields[1]);
+            // fall through: the tampered line does not exist for us
+        }
     }
     return ironman_passport::RUN_NOT_FOUND;
 }
@@ -282,8 +381,12 @@ bool registerRun(const std::string& runId, const std::string& slot,
     std::string content;
     readFileToString(widen(regPath), content);
 
-    const std::string newLine = runId + "|" + status + "|" + slot + "|"
+    const std::string line5 = runId + "|" + status + "|" + slot + "|"
         + createdUtc + "|" + utcNowIso();
+    // Step 6.3: append the salted FNV-1a-64 checksum as the 6th field (the
+    // salt is created on first use; without it we degrade to a 5-field line).
+    const std::string checksum = registryChecksum(getOrCreateSalt(), line5);
+    const std::string newLine = checksum.empty() ? line5 : line5 + "|" + checksum;
     std::string merged;
     bool replaced = false;
     size_t pos = 0;
@@ -321,6 +424,43 @@ ironman_passport::RunStatus runStatusByRunId(const std::string& runId)
 ironman_passport::RunStatus runStatusBySlot(const std::string& slot)
 {
     return runStatusLookup(2, slot);
+}
+
+bool slotRegistered(const std::string& slot)
+{
+    // Checksum-IGNORING scan (contrast with runStatusLookup): any non-empty
+    // line whose slot field (index 2) matches counts, valid checksum or not.
+    // Rationale (owner test 2026-12-12, step6_mygui_ok): after ironman.lock
+    // was deleted, the slot's registry line had a dead checksum (the salt
+    // file was regenerated after the line was written) - runStatusBySlot
+    // read NOT_FOUND and the load passed as ALLOW_LEGACY. A slot the
+    // registry remembers must never load without its lock.
+    if (slot.empty())
+        return false;
+    const std::string regPath = registryPath();
+    if (regPath.empty())
+        return false;
+    std::string content;
+    if (!readFileToString(widen(regPath), content))
+        return false; // no registry file yet
+
+    size_t pos = 0;
+    while (pos < content.size())
+    {
+        const size_t eol = content.find('\n', pos);
+        const size_t lineEnd = (eol == std::string::npos) ? content.size() : eol;
+        std::string line = content.substr(pos, lineEnd - pos);
+        while (!line.empty() && (line[line.size() - 1] == '\r'))
+            line.erase(line.size() - 1);
+        pos = (eol == std::string::npos) ? content.size() : eol + 1;
+        if (line.empty())
+            continue;
+        std::vector<std::string> fields;
+        splitFields(line, fields);
+        if (fields.size() > 2 && fields[2] == slot)
+            return true;
+    }
+    return false;
 }
 
 } // namespace ironman_passport

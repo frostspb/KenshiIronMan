@@ -47,7 +47,7 @@ __declspec(dllexport) void startPlugin()
         // permanent save/load hooks. Only on a supported binary: the gate
         // blocks and rewrites game state, a wrong RVA table is not an option.
         if (ironman_gate::install())
-            DebugLog("KenshiIronMan ironman gate: all 11 hooks installed.");
+            DebugLog("KenshiIronMan ironman gate: all 18 hooks installed.");
         else
             ErrorLog("KenshiIronMan ironman gate: some hooks FAILED to install (see log above).");
     }
