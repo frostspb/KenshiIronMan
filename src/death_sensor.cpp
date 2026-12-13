@@ -436,7 +436,7 @@ void runPoll()
             {
                 s_deadLogged = true;
                 klog::line(0, "SENSOR",
-                    "SQUAD DEAD CONFIRMED (living=0 for %d polls) - no action until Step 7",
+                    "SQUAD DEAD CONFIRMED (living=0 for %d polls) - handed over to the ironman gate (Step 7)",
                     s_confirmCount);
             }
         }

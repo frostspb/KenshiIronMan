@@ -426,6 +426,72 @@ ironman_passport::RunStatus runStatusBySlot(const std::string& slot)
     return runStatusLookup(2, slot);
 }
 
+int quarantineSlotFolder(const std::string& saveDir, const std::string& runId,
+                         bool dryRun, std::string* targetOut,
+                         unsigned long* lastError)
+{
+    if (targetOut != 0)
+        targetOut->clear();
+    if (lastError != 0)
+        *lastError = 0;
+
+    if (saveDir.empty() || runId.empty())
+        return 3;
+
+    // Folder must exist (a run that died before its first save has none).
+    const DWORD attrs = GetFileAttributesW(widen(saveDir).c_str());
+    if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0)
+        return 2;
+
+    // R7: only a folder holding a VALID lock of THIS run may be touched.
+    const LockData lock = readLock(saveDir);
+    if (!lock.valid || lock.runId != runId)
+        return 3;
+
+    // <parent>\<name> -> <parent>\_dead_<name>
+    const size_t slash = saveDir.rfind('\\');
+    if (slash == std::string::npos || slash + 1 >= saveDir.size())
+        return 3; // unexpected path shape; refuse rather than guess
+    const std::string parent = saveDir.substr(0, slash);
+    const std::string name = saveDir.substr(slash + 1);
+
+    // 0.8.1: _dead_<name>, or _dead_<name>-2, -3, ... when an earlier dead
+    // run already owns that name (a repeated leader name used to make the
+    // quarantine skip forever). 999 corpses of one slot name = give up.
+    const unsigned c_maxVariants = 999;
+    std::string target;
+    for (unsigned variant = 1;; ++variant)
+    {
+        target = parent + "\\_dead_" + name;
+        if (variant > 1)
+        {
+            char suffix[16];
+            _snprintf_s(suffix, sizeof(suffix), _TRUNCATE, "-%u", variant);
+            target += suffix;
+        }
+        if (targetOut != 0)
+            *targetOut = target;
+        if (GetFileAttributesW(widen(target).c_str()) == INVALID_FILE_ATTRIBUTES)
+            break; // free name
+        if (variant >= c_maxVariants)
+            return 4;
+    }
+
+    if (dryRun)
+        return 1;
+
+    // Same-volume rename = one atomic NTFS metadata operation (WRITE_THROUGH
+    // only matters for a copy+delete fallback, which never happens here).
+    if (!MoveFileExW(widen(saveDir).c_str(), widen(target).c_str(),
+                     MOVEFILE_WRITE_THROUGH))
+    {
+        if (lastError != 0)
+            *lastError = (unsigned long)GetLastError();
+        return -1;
+    }
+    return 0;
+}
+
 bool slotRegistered(const std::string& slot)
 {
     // Checksum-IGNORING scan (contrast with runStatusLookup): any non-empty

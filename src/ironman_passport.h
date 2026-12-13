@@ -75,6 +75,25 @@ namespace ironman_passport
     // lines are ignored here (they read RUN_NOT_FOUND).
     RunStatus runStatusBySlot(const std::string& slot);
 
+    // Step 7.1b (R7): quarantines the run's save folder on permadeath.
+    // Renames <saveDir> to <parent>\_dead_<name> - ONLY after re-reading its
+    // ironman.lock and matching run_id (a foreign or lock-less folder is
+    // never touched). A second dead run with the same slot name gets
+    // _dead_<name>-2, -3, ... (0.8.1: an older corpse is never overwritten
+    // and a repeated leader name never skips the quarantine). dryRun = true
+    // validates everything and only reports what WOULD happen. Result codes:
+    //   0 quarantined, 1 dry-run (folder would be quarantined),
+    //   2 no folder on disk (run died before its first save),
+    //   3 lock missing / invalid / foreign run (refused, R7),
+    //   4 no free _dead_<name> variant, -1 rename failed.
+    // targetOut (optional) receives the quarantine target path whenever one
+    // was determined (codes 0/1/4); lastError (optional) receives
+    // GetLastError() for code -1. The CALLER must make sure the engine's
+    // SaveFileSystem is idle (no save worker holding handles in the folder).
+    int quarantineSlotFolder(const std::string& saveDir, const std::string& runId,
+                             bool dryRun, std::string* targetOut = 0,
+                             unsigned long* lastError = 0);
+
     // Step 6.3 fix (2026-12-12): checksum-IGNORING existence check - true
     // when ANY registry line carries this slot, including lines whose
     // checksum failed (salt regenerated, hand edit, pre-6.3 5-field line).

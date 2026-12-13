@@ -83,7 +83,24 @@
 // the CONFIRMED quit is consumed, the QuitPhase machine saves on the world
 // tick, waits for the passport and re-issues the original - the engine
 // then quits exactly like vanilla on its next frame.
-#define KENSHI_IRONMAN_VERSION_STRING "0.7.10-savequit"
+#define KENSHI_IRONMAN_VERSION_STRING "0.8.1-permadeath"
+// 0.8.1-permadeath: REAL slot quarantine (owner confirmation 2026-12-13
+// after the dry-run PASS, traces/step7_080_dead.txt / step7_080_reload.txt):
+// c_quarantineDryRun = false. Two fixes from that trace: (1) the death
+// confirmation landed INSIDE an in-flight periodic autosave (+68.813 s,
+// SaveFileSystem idle only at +68.844 s) - the rename is now armed in
+// enterDead() and performed by runPendingQuarantine() on the first idle tick
+// (30 s timeout, GetLastError logged); (2) a taken _dead_<slot> name gets
+// -2, -3, ... instead of skipping the quarantine forever. The sensor's
+// confirmation line no longer says "no action until Step 7".
+// 0.8.0-permadeath: Step 7 (owner design 2026-12-13, canonical Kenshi
+// permadeath - NO kick to the main menu, the camera stays in the world).
+// death_sensor isSquadDead (3-poll debounce) -> gate STATE_DEAD: registry
+// mark DEAD, slot quarantine (R7 lock-validated, dry_run default, rename to
+// _dead_<slot>), ALL saving blocked while dead (incl. the Save & Quit exit
+// save and the passport finalizer so a late ALIVE write cannot resurrect
+// the run), modal "run over" box; a later Load/Continue of the slot reads
+// BLOCK_DEAD. Pause-menu New Game exits the dead run into a fresh one.
 // 0.7.10-savequit (owner decision, 2026-12-12): the exit save now runs
 // PAUSED (the vanilla pause-menu save state) - the world no longer runs
 // unattended for the save duration. The 0.7.5/0.7.6 unpause machinery is

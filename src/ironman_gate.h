@@ -11,7 +11,10 @@
 //   MAIN_MENU --(execute signal 2/3 from the menu, signal 4 always)--> LOADING
 //   LOADING   --(original execute returns with signal back to 0)------> IN_SESSION
 //   IN_SESSION--(TitleScreen::_NV_show(true))------------------------> MAIN_MENU
-//   DEAD is reserved for Step 7.
+//   IN_SESSION--(death sensor: living == 0 for 3 polls)--------------> DEAD
+//   DEAD      --(TitleScreen::_NV_show(true) / pause-menu New Game)-> MAIN_MENU/LOADING
+//   Step 7 (0.8.0): DEAD keeps the player in the world (no kick); all
+//   saving is blocked and the run is DEAD in the registry.
 //
 // Scope of Step 3: block IN-SESSION manual Save/Load/F5/F9/Import, redirect
 // autosaves into the run's slot, generate the RunID and write the passport

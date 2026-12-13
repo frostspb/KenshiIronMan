@@ -91,8 +91,11 @@ enum GateState
 {
     STATE_MAIN_MENU = 0,
     STATE_LOADING,
-    STATE_IN_SESSION
-    // STATE_DEAD reserved for Step 7
+    STATE_IN_SESSION,
+    // Step 7 (0.8.0): death confirmed by the sensor. The player stays in the
+    // world watching (canonical Kenshi permadeath, owner 2026-12-13) - only
+    // ALL saving is blocked and the run is DEAD in the registry.
+    STATE_DEAD
 };
 
 const char* stateName(GateState s)
@@ -102,6 +105,7 @@ const char* stateName(GateState s)
     case STATE_MAIN_MENU:  return "MAIN_MENU";
     case STATE_LOADING:    return "LOADING";
     case STATE_IN_SESSION: return "IN_SESSION";
+    case STATE_DEAD:       return "DEAD";
     default:               return "?";
     }
 }
@@ -126,6 +130,19 @@ bool s_saveAuthorized = false;
 // Passport finalization (set when a run-slot autosave completed).
 bool  s_pendingFinalize = false;
 DWORD s_finalizeSince   = 0;
+
+// Step 7.1b (0.8.1): deferred slot quarantine. enterDead() only ARMS it;
+// the rename itself runs from the tick once SaveFileSystem is idle. Reason
+// (traces/step7_080_dead.txt): the periodic autosave was still being written
+// when the death was confirmed (+68.813 s; the finalizer saw an idle
+// SaveFileSystem only at +68.844 s) - a rename issued right there races the
+// worker (its open handles -> ERROR_ACCESS_DENIED, or a half-written corpse).
+// The target is captured per run, so leaving the dead session (New Game)
+// neither loses nor misdirects a still-pending quarantine.
+bool        s_pendingQuarantine = false;
+std::string s_quarantineDir;    // slot folder of the dead run
+std::string s_quarantineRunId;  // run_id of the dead run (R7 re-check)
+DWORD       s_quarantineSince = 0;
 
 // Step 6.1b (0.7.9): the deferred Save & Quit state machine. The 0.7.7/0.7.8
 // theory "shutDown is called from a MyGUI click dispatch by an unnamed
@@ -734,6 +751,128 @@ void resetSession()
     death_sensor::reset();
 }
 
+// ------------------------------------------------------------------ Step 7
+
+// 7.2 (R7): 0.8.1-permadeath - REAL quarantine (owner confirmation
+// 2026-12-13, after the dry-run PASS in traces/step7_080_dead.txt). The
+// config-file switch for it arrives in Step 8.
+const bool c_quarantineDryRun = false;
+
+// 7.1: IN_SESSION -> DEAD. The death sensor has confirmed living == 0 (its
+// own 3-poll debounce already guards against the 0.3.1 false positives).
+// Actions in order (PLAN 7.1): registry DEAD -> slot quarantine (R7: only
+// with this session's valid lock) -> all saving blocked from now on -> the
+// 7.1c modal box. NO kick to the main menu (owner 2026-12-13): the camera
+// stays in the world - canonical Kenshi permadeath, the player exits when
+// they have watched enough.
+void enterDead(void* caller)
+{
+    s_state = STATE_DEAD;
+    s_nextAutoSaveAt = 0; // 7.1b.4: no further autosaves while dead
+    s_introHudAt = 0;
+    klog::line(caller, "GATE PERMADEATH",
+        "death confirmed by the sensor: state IN_SESSION -> DEAD (run_id=%s)",
+        s_runId.c_str());
+
+    // 1) Registry: mark the run DEAD (atomic upsert, re-reads on load).
+    const bool marked =
+        ironman_passport::registerRun(s_runId, s_slotName, s_createdUtc, "DEAD");
+    klog::line(caller, "GATE PERMADEATH",
+        "registry mark DEAD %s (run_id=%s slot=\"%s\")",
+        marked ? "written" : "FAILED", s_runId.c_str(), s_slotName.c_str());
+
+    // 2) Slot quarantine (R7 validated). s_saveDir is the real on-disk
+    // target captured by the saveGame hook; empty = the run died before its
+    // first save (nothing on disk to quarantine). 0.8.1: only ARMED here -
+    // runPendingQuarantine() (below) renames once SaveFileSystem is idle,
+    // because the death confirmation can land inside an in-flight save.
+    if (!s_saveDir.empty())
+    {
+        s_quarantineDir     = s_saveDir;
+        s_quarantineRunId   = s_runId;
+        s_quarantineSince   = GetTickCount();
+        s_pendingQuarantine = true;
+        klog::line(caller, "GATE PERMADEATH",
+            "slot quarantine armed (dry_run=%d folder=\"%s\") - renames when "
+            "SaveFileSystem is idle",
+            c_quarantineDryRun ? 1 : 0, s_saveDir.c_str());
+    }
+    else
+    {
+        klog::line(caller, "GATE PERMADEATH",
+            "slot quarantine skipped: no save dir captured (died before the first save)");
+    }
+
+    // 3) 7.1c: the modal box (own MyGUI window, deferred to the idle execute
+    // tick by menuMessageBox). HUD echo for the log side.
+    hud("Ironman: the run is over - all saving is blocked.");
+    menuMessageBox(
+        "Your squad has fallen. This Ironman run is over and cannot be "
+        "loaded again.\nYou may keep watching the world; quit through the "
+        "menu when you are ready.");
+}
+
+// 0.8.1: performs the quarantine armed by enterDead(). Called from the tick;
+// while SaveFileSystem reports a save in flight it simply comes back on the
+// next tick (the engine never abandons a write in flight). Bounded by
+// c_finalizeTimeoutMs so a stuck worker cannot pin the rename forever.
+// NOT cleared by resetSession(): a New Game started from the dead session
+// must not lose a quarantine that is still waiting for the idle worker.
+void runPendingQuarantine()
+{
+    if (!s_pendingQuarantine)
+        return;
+
+    SaveFileSystem* sfs = SaveFileSystem::getSingleton();
+    const bool busy   = sfs ? sfs->busy() : false;
+    const bool saving = sfs ? (sfs->state == SaveFileSystem::SAVING) : false;
+    if (busy || saving)
+    {
+        if (GetTickCount() - s_quarantineSince > c_finalizeTimeoutMs)
+        {
+            klog::line(0, "GATE PERMADEATH",
+                "slot quarantine TIMEOUT after %u ms (SaveFileSystem busy=%d "
+                "saving=%d) - giving up, slot stays un-renamed (registry DEAD "
+                "still blocks the load)",
+                (unsigned)c_finalizeTimeoutMs, busy ? 1 : 0, saving ? 1 : 0);
+            s_pendingQuarantine = false;
+        }
+        return;
+    }
+    s_pendingQuarantine = false;
+
+    std::string target;
+    unsigned long lastError = 0;
+    const int q = ironman_passport::quarantineSlotFolder(
+        s_quarantineDir, s_quarantineRunId, c_quarantineDryRun, &target,
+        &lastError);
+    klog::line(0, "GATE PERMADEATH",
+        "slot quarantine: %s (dry_run=%d folder=\"%s\" target=\"%s\")",
+        q == 0 ? "RENAMED" :
+        q == 1 ? "dry-run: folder would be quarantined" :
+        q == 2 ? "no folder on disk" :
+        q == 3 ? "REFUSED: lock missing/invalid/foreign" :
+        q == 4 ? "SKIPPED: no free _dead_<slot> name" :
+                 "FAILED (rename error)",
+        c_quarantineDryRun ? 1 : 0, s_quarantineDir.c_str(), target.c_str());
+    if (q == -1)
+        klog::line(0, "GATE PERMADEATH",
+            "slot quarantine: MoveFileExW failed - GetLastError=%lu",
+            (unsigned long)lastError);
+
+    // The pending passport write of the in-flight save belongs to the dead
+    // run: the finalizer would only skip it (its STATE_DEAD branch), and
+    // after the rename its folderExists probe would miss and report a
+    // misleading TIMEOUT 30 s later. SaveFileSystem is idle here, so the
+    // Save & Quit "settled" semantics (finalizer ran after the worker) hold.
+    if (q == 0 && s_pendingFinalize && s_state == STATE_DEAD)
+    {
+        s_pendingFinalize = false;
+        klog::line(0, "GATE",
+            "finalize skipped: run is DEAD (lock untouched, status stays DEAD)");
+    }
+}
+
 // ------------------------------------------------------------------ hooks
 
 // SaveManager::save(const std::string&, bool autosave)
@@ -743,6 +882,15 @@ void hook_save(SaveManager* self, const std::string& name, bool autosave)
 #if KENSHI_IRONMAN_TRACER
     TRACER_LOG("SaveManager::save", "name=\"%s\" autosave=%d", name.c_str(), autosave ? 1 : 0);
 #endif
+    if (s_state == STATE_DEAD && !s_runId.empty())
+    {
+        // Step 7.1b.4: a dead run never writes again - the slot must not be
+        // recreated by a late vanilla/RE_Kenshi autosave on the way out.
+        klog::line(_ReturnAddress(), "GATE BLOCK",
+            "save(name=\"%s\") blocked: run is DEAD", name.c_str());
+        hud("Ironman: the run is over - all saving is blocked.");
+        return; // original NOT called
+    }
     if (s_state == STATE_IN_SESSION && !s_runId.empty())
     {
         if (!autosave)
@@ -956,6 +1104,26 @@ void hook_execute(SaveManager* self)
                 }
             }
         }
+        else if (s_state == STATE_DEAD)
+        {
+            if (signalBefore == 4)
+            {
+                // Pause-menu New Game is the player's own way out of a dead
+                // run (no quit-to-menu exists): starts a fresh run.
+                startNewRun(caller, true);
+            }
+            else
+            {
+                // 7.1b.4: no saves and no loads for a dead run (the menu
+                // gate below already blocks a later load of the DEAD slot).
+                self->signal = 0;
+                self->delay = 0;
+                blocked = true;
+                klog::line(caller, "GATE BLOCK",
+                    "execute(signal=%d) blocked: run is DEAD", signalBefore);
+                hud("Ironman: the run is over - saving and loading are blocked.");
+            }
+        }
         else if (s_state == STATE_MAIN_MENU)
         {
             if (signalBefore == 4) // NEWGAME: always a new session
@@ -1032,7 +1200,9 @@ void hook_execute(SaveManager* self)
 void (*orig_updateAutoSave)(SaveManager*);
 void hook_updateAutoSave(SaveManager* self)
 {
-    if (s_state == STATE_IN_SESSION && !s_runId.empty())
+    // Step 7: STATE_DEAD keeps the vanilla timer frozen too (belt and braces
+    // for 7.1b.4 - the save detour blocks everything anyway).
+    if ((s_state == STATE_IN_SESSION || s_state == STATE_DEAD) && !s_runId.empty())
     {
         if (!s_vanillaTimerFrozen)
         {
@@ -1056,7 +1226,7 @@ void hook_updateAutoSave(SaveManager* self)
 void (*orig_showSave)(SaveManager*);
 void hook_showSave(SaveManager* self)
 {
-    if (s_state == STATE_IN_SESSION && !s_runId.empty())
+    if ((s_state == STATE_IN_SESSION || s_state == STATE_DEAD) && !s_runId.empty())
     {
         klog::line(_ReturnAddress(), "GATE BLOCK", "showSave blocked in session");
         hud("Ironman: manual saves are blocked in this session.");
@@ -1071,7 +1241,7 @@ void hook_showSave(SaveManager* self)
 void (*orig_showLoad)(SaveManager*);
 void hook_showLoad(SaveManager* self)
 {
-    if (s_state == STATE_IN_SESSION && !s_runId.empty())
+    if ((s_state == STATE_IN_SESSION || s_state == STATE_DEAD) && !s_runId.empty())
     {
         klog::line(_ReturnAddress(), "GATE BLOCK", "showLoad blocked in session");
         hud("Ironman: loading is blocked during a session.");
@@ -1086,7 +1256,7 @@ void hook_showLoad(SaveManager* self)
 void (*orig_showImport)(SaveManager*);
 void hook_showImport(SaveManager* self)
 {
-    if (s_state == STATE_IN_SESSION && !s_runId.empty())
+    if ((s_state == STATE_IN_SESSION || s_state == STATE_DEAD) && !s_runId.empty())
     {
         klog::line(_ReturnAddress(), "GATE BLOCK", "showImport blocked in session");
         hud("Ironman: importing is blocked during a session.");
@@ -1465,6 +1635,16 @@ void onGameTick()
     // other tick business (intro HUD / periodic timer) may interfere.
     if (s_quitPhase == QUIT_ARMED)
     {
+        if (s_state == STATE_DEAD)
+        {
+            // 7.1b.4 race: the squad died while the quit was armed - skip
+            // the exit save (a dead run never writes) and quit as-is.
+            klog::line(0, "GATE QUIT",
+                "Save & Quit: run is DEAD - skipping the exit save");
+            s_quitPhase = QUIT_QUITTING;
+        }
+        else
+        {
         s_nextAutoSaveAt = 0; // the periodic timer is moot now
         SaveManager* sm = SaveManager::getSingleton();
         if (sm != 0 && !s_slotName.empty())
@@ -1493,6 +1673,7 @@ void onGameTick()
             klog::line(0, "GATE QUIT",
                 "Save & Quit: SaveManager unavailable - quitting without a save");
             s_quitPhase = QUIT_QUITTING;
+        }
         }
     }
     else if (s_quitPhase == QUIT_SAVING)
@@ -1537,6 +1718,18 @@ void onGameTick()
         }
         return;
     }
+
+    // ------------------------------------------------------------------
+    // Step 7.1a: permadeath trigger. The sensor polls BEFORE this hook
+    // (tick.cpp order) and owns the debounce (3 consecutive polls with
+    // living == 0); a legacy session never reaches here (run id empty).
+    if (s_state == STATE_IN_SESSION && !s_runId.empty()
+        && death_sensor::isSquadDead())
+        enterDead(0);
+
+    // Step 7.1b (0.8.1): the armed slot quarantine runs on the first tick
+    // with an idle SaveFileSystem (see runPendingQuarantine).
+    runPendingQuarantine();
 
     // Deferred intro HUD message. Step 6.4: in addition to the delay (the
     // location banner covers the HUD right after a session starts) the
@@ -1636,6 +1829,15 @@ void onGameTick()
 
     // Idempotent: re-written after EVERY completed autosave (SaveFileSystem
     // may recreate the slot folder), and the registry line is refreshed too.
+    // Step 7: a DEAD run is never re-registered ALIVE (a save that was in
+    // flight when the death was confirmed is the last one the run gets).
+    if (s_state == STATE_DEAD)
+    {
+        s_pendingFinalize = false;
+        klog::line(0, "GATE",
+            "finalize skipped: run is DEAD (lock untouched, status stays DEAD)");
+        return;
+    }
     if (ironman_passport::writeLock(s_saveDir, s_runId, s_slotName, s_createdUtc)
         && ironman_passport::registerRun(s_runId, s_slotName, s_createdUtc, "ALIVE"))
     {

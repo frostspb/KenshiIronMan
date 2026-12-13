@@ -439,3 +439,106 @@ traces/step6_final.txt).**
 
 **Build.** 0.7.10-savequit, zero warnings (/W4, v100 x64), deployed SHA256
 `E9B0BD1FE20890A424AD9F3E2F6B50016A1E491437D6F5BDC5592765201A2C95`, 146 944 B.
+
+## Step 7 — Permadeath (0.8.0-permadeath / 0.8.1-permadeath, 2026-12-13)
+
+**Goal.** R6: when every player-faction character is truly dead (KO / coma counts as alive) the run is
+marked `DEAD`, its slot is quarantined, nothing can be saved or loaded for it any more, and a later
+menu Load is refused with `BLOCK_DEAD`. Owner design (canonical Kenshi): NO kick to the main menu - the
+camera stays in the world behind a modal "run over" box and the player quits when ready.
+
+**Architecture.**
+- Trigger: `death_sensor::isSquadDead()` (3 consecutive polls with living == 0, 1.5 s poll cadence) is
+  checked on the gate tick -> `enterDead()` moves the gate `IN_SESSION -> DEAD`. A legacy session (no
+  run id) never reaches it.
+- Actions on DEAD, in order: registry mark `DEAD` (atomic upsert, written FIRST so the load is blocked
+  whatever happens next) -> arm the slot quarantine (R7) -> HUD line + the modal "run over" box (the
+  Step 6.5 `menuMessageBox` window, created on the idle execute tick).
+- While DEAD: `hook_save` blocks ALL saves (manual, periodic autosave, RE_Kenshi emergency saves),
+  `showSave` / `showLoad` / `showImport` are blocked, `execute` refuses signals 1/2/3 (signal 4 =
+  pause-menu New Game is allowed and starts a fresh run with a session reset), `updateAutoSave` stays
+  frozen, `Save & Quit` skips the exit save (`QUIT_ARMED` in DEAD goes straight to `QUIT_QUITTING`),
+  and the passport finalizer never re-registers ALIVE over DEAD - a save that was in flight when the
+  death was confirmed is the run's last.
+- A later menu Load / Continue reads `BLOCK_DEAD` through the existing `judgeMenuLoad`: the verdict is
+  keyed by the run_id inside `ironman.lock`, so the folder rename does not matter.
+
+**Slot quarantine (`ironman_passport::quarantineSlotFolder`).**
+- `<save>\<slot>` -> `<save>\_dead_<slot>` with `MoveFileExW` (same volume = one atomic NTFS rename,
+  crash-safe). Result codes: 0 renamed, 1 dry-run, 2 no folder on disk (died before the first save),
+  3 refused (lock missing / invalid / foreign run_id), 4 no free `_dead_<slot>` variant, -1 rename
+  failed (`GetLastError()` logged). R7: the lock is re-read and must carry THIS run_id.
+- 0.8.0 shipped with `dry_run = true`; 0.8.1 switched it off after the owner's dry-run confirmation.
+- 0.8.1 hardening, both findings from `traces/step7_080_dead.txt` (plugin-relative times):
+  1. **In-flight save race.** The periodic autosave fired at +68.532 s, `SaveManager::saveGame`
+     returned at +68.797 s (async submission - the `SaveFileSystem` worker was still writing), the
+     sensor confirmed the death at +68.813 s and the 0.8.0 dry-run quarantine ran right there; the
+     passport finalizer saw an idle `SaveFileSystem` only at +68.844 s. A real rename issued at that
+     moment races the worker (its open handles -> `ERROR_ACCESS_DENIED`, or a half-written corpse).
+     Fix: `enterDead()` only ARMS the quarantine (`s_pendingQuarantine` + captured folder / run_id);
+     `runPendingQuarantine()` performs it from the tick as soon as `SaveFileSystem` reports neither
+     `busy()` nor `state == SAVING` (30 s timeout; the registry mark already blocks the load either
+     way). It also clears the dead run's pending passport finalize - otherwise the finalizer's
+     `folderExists` probe would miss the renamed folder and report a misleading TIMEOUT 30 s later.
+     The pending quarantine survives `resetSession()` (a New Game started from the dead session cannot
+     lose a still-waiting rename), and the R7 re-check against the captured run_id keeps it from
+     touching a same-named folder of a newer run.
+  2. **Taken target name.** With `_dead_<slot>` already present the quarantine returned 4 (SKIPPED)
+     forever - a second dead run with the same leader name was never quarantined. The name now gets
+     `-2`, `-3`, ... (up to 999 variants).
+- The sensor's confirmation line no longer says "no action until Step 7".
+
+**Validation (0.8.0 dry-run, traces/step7_080_dead.txt, 592 lines / 111 s).**
+- 10.5 s: menu Load `Ironman-Hiroto` -> `ALLOW_RUN`. 29.8 s: F5 -> `GATE BLOCK: manual
+  save(name="quicksave") blocked in session`.
+- 52.4 .. 55.4 s: squad down, up, down again - `SENSOR: poll ... ko=1 ... living=1 verdict=OK`
+  (KO counts as alive, scenario F). 70.4 s: `SENSOR.event ... KO -> DEAD`,
+  `living=0 verdict=PENDING`.
+- 73.2 .. 73.5 s: periodic autosave (interval 60 s) -> `saveGame -> ...\Ironman-Hiroto` ->
+  `autosave completed ... passport write pending`.
+- 73.47 s: `SENSOR: SQUAD DEAD CONFIRMED (living=0 for 3 polls)` -> `GATE PERMADEATH: state
+  IN_SESSION -> DEAD` -> `registry mark DEAD written` -> `slot quarantine: dry-run: folder would be
+  quarantined (dry_run=1 ...)` (scenario A).
+- 73.51 s: `GATE: menu box shown: "Your squad has fallen. ..."` (world tick = deferred) and
+  `GATE: finalize skipped: run is DEAD (lock untouched, status stays DEAD)`; 84.2 s: `menu box
+  closed by the player`.
+- 89.0 s / 90.5 s: pause-menu Load / Save -> `GATE BLOCK: showLoad / showSave blocked in session`
+  (scenario B, menu half).
+- 94.6 s: pause-menu New Game -> `execute: state=DEAD signal=4` -> `NEWGAME (from pause menu, session
+  reset): new run started run_id=A0547A1D-...` (scenario E).
+- 110.9 .. 111.2 s: quit from the NEW run: regular Save & Quit (`Ironman-Arh`, passport written,
+  `re-issuing the quit confirmation`), clean exit. No SEH / access violation in the whole run.
+
+**Validation (0.8.0, traces/step7_080_reload.txt, 214 lines).** Restart -> menu Load
+`Ironman-Hiroto` -> `GATE BLOCK: menu load via load(SaveInfo) slot="Ironman-Hiroto" blocked:
+verdict=BLOCK_DEAD (run is DEAD in the registry)` -> `menu box shown: "This Ironman run is dead and
+cannot be loaded."` -> box closed -> `TitleScreen::exitGame` -> clean exit; no `loadGame` (scenario D).
+
+**Not exercised by the 0.8.0 runs -> 0.8.1 owner smoke.** The real rename itself (`slot quarantine:
+RENAMED (... target="...\_dead_<slot>")` + the folder on disk, then its reload = `BLOCK_DEAD`),
+quitting directly from DEAD (scenario C: no exit save, `Save & Quit: run is DEAD - skipping the exit
+save`) and F5 while DEAD (`GATE BLOCK: save(...) blocked: run is DEAD`).
+
+**Engine notes from the traces.**
+- `SaveManager::saveGame` returning 0 is only the async submission: on a tiny world the
+  `SaveFileSystem` worker stayed busy for roughly 300 ms more. `busy()` / `state == SAVING` is the
+  only reliable "save finished" signal.
+- After a blocked menu load the engine rebuilds its menu GUI: `MyGUIEngine_x64: Game loading...` is
+  printed, `ForgottenGUI::restart` follows 2-4 s later; the menu stays usable (same sequence in
+  `traces/step6_final.txt` - pre-existing).
+- After New Game from a dead session `SaveManager::currentGame` still names the old slot until the
+  first save of the new run (harmless: every save is redirected to the new run's slot).
+- RE_Kenshi's `Error ... Could not initialize UI` line appears once per start in 30 trace files
+  (loader noise, the main menu loads anyway).
+- Log vocabulary of the modal box: `GATE: menu box shown` / `menu box closed by the player`.
+
+**Build.** 0.8.1-permadeath, zero warnings (/W4, v100 x64), deployed SHA256
+`70816D6B0D4BA15E09FF3893E21C1BED104C1CC7F6D3C5C243AC1A263032E501`, 152 064 B (2026-12-13).
+
+In-game smoke PASS 2026-12-13 (owner): `traces/step7_081_dead.txt` - autosave before death, SQUAD DEAD
+after 3 polls, registry mark DEAD, real quarantine rename to `_dead_Ironman-Faamin` (disk cross-checked:
+old folder gone), "run over" modal, F5/quickload blocked while DEAD, quit from DEAD with no exit save
+(quit passes through vanilla, `phase=0` straight to cleanup/shutDown); `traces/step7_081_reload.txt` -
+restart, menu Load of `_dead_Ironman-Faamin` blocked with BLOCK_DEAD + modal box, clean shutdown. Step 7
+closed. Follow-ups for Step 8: echo the quarantine result code and the run_id in the BLOCK_DEAD verdict
+log line.
