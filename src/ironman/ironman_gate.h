@@ -1,12 +1,12 @@
 #pragma once
 
-// Ironman gate (PLAN.md Steps 3-6, D16): the session state machine and the 18
-// permanent save/load/quit hooks (12 through Step 5, the Step 6.1a quit-path
-// discovery hooks TitleScreen::exitGame / ForgottenGUI::restart,
-// ForgottenGUI::shutDown - log-only since 0.7.7, the 0.7.6 teardown
-// diagnostics clearGUI/cleanup, and the 0.7.9 raw-address hook of the
-// confirmed-quit handler pause-menu onExitConfirmed, RVA 0x913050 in
-// RE_Kenshi\Kenshi_x64.exe - verified in memory before hooking).
+// Ironman gate (PLAN.md Steps 3-7, D16): the session state machine and the
+// permanent save/load hooks. Step 8.2 split: this TU keeps the session
+// state machine + save/load hooks (12 detours); the Save & Quit machine +
+// quit hooks live in gate_quit.cpp (ForgottenGUI::shutDown + the 0.7.9 raw
+// onExitConfirmed hook, RVA 0x913050 in RE_Kenshi\Kenshi_x64.exe - verified
+// in memory before hooking); the Step 6.5 modal boxes in gate_ui.cpp.
+// One detour per game function, forever (D14).
 //
 //   MAIN_MENU --(execute signal 2/3 from the menu, signal 4 always)--> LOADING
 //   LOADING   --(original execute returns with signal back to 0)------> IN_SESSION
@@ -25,15 +25,10 @@
 
 namespace ironman_gate
 {
-    // Installs the 18 permanent hooks. Called from startPlugin() AFTER the
-    // tick hub and only on a supported Kenshi version. One detour per
-    // game function, forever (D14): the 10 hooks moved here from
-    // tracer_hooks.cpp + SaveManager::showImport + SaveManager::updateAutoSave
-    // (Step 5) + TitleScreen::exitGame / ForgottenGUI::restart (Step 6.1a)
-    // + ForgottenGUI::shutDown (Step 6.1b, log-only) + clearGUI/cleanup
-    // (0.7.6 diagnostics) + the confirmed-quit handler (0.7.9, raw address;
-    // skipped with an ErrorLog when the running binary does not match the
-    // analysed one - the game then quits vanilla).
+    // Installs the permanent hooks (12 save/load detours here + the quit
+    // hooks via gate_quit::installQuitHooks). Called from startPlugin()
+    // AFTER the tick hub and only on a supported Kenshi version. One
+    // detour per game function, forever (D14).
     bool install();
 
     // Called by the tick hub after death_sensor::onGameTick(). Finalizes the

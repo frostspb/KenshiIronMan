@@ -1,41 +1,36 @@
-// Ironman gate (PLAN.md Step 3/4, D16): implementation.
+// Ironman gate (PLAN.md Steps 3-7, D16): implementation of the session
+// state machine and the save/load hooks. Gate decisions log through klog
+// ("GATE ..." lines) unconditionally, so the in-game scenarios validate the
+// state machine in release builds too.
 //
-// Step 4 addition: menu Load / Continue / Import (R5) - the load/import
-// detours run judgeMenuLoad() BEFORE the original (block = original not
-// called, the menu stays up); execute re-checks as defense in depth.
+// Step 4: menu Load / Continue / Import (R5) - the load/import detours run
+// judgeMenuLoad() BEFORE the original (block = original not called, the
+// menu stays up); execute re-checks as defense in depth.
 //
-// Step 5 addition (0.6.0-autosave): periodic autosave timer. The 12th hook
-// SaveManager::updateAutoSave moved here from src/tracer_hooks.cpp (tracer
-// 20 -> 19, gate 11 -> 12, hub 1 = 32 total, D14 kept): in an ironman
-// session the original is NOT called (vanilla timer frozen, one log line on
-// the transition); own timer in onGameTick() calls orig_save(slot, true).
+// Step 5 (0.6.0-autosave): SaveManager::updateAutoSave moved here from the
+// tracer (one detour per address, D14): in an ironman session the original
+// is NOT called (vanilla timer frozen, one log line per session); the own
+// timer in onGameTick() calls orig_save(slot, true).
 //
-// 18 permanent hooks (one detour per address, D14): the 12 through Step 5
-// (SaveManager: save, load x2, saveGame, newGame, import, execute, showSave,
-// showLoad, showImport, updateAutoSave + TitleScreen::_NV_show) plus the
-// Step 6 exit hooks TitleScreen::exitGame, ForgottenGUI::restart (6.1a
-// discovery), ForgottenGUI::shutDown (log-only since 0.7.7), the 0.7.6
-// teardown-order diagnostics ForgottenGUI::clearGUI + SaveFileSystem::cleanup,
-// and the 0.7.9 raw-address hook of the confirmed-quit handler
-// pause-menu onExitConfirmed (RVA 0x913050 in RE_Kenshi\Kenshi_x64.exe,
-// verified in memory before hooking - see the 0.7.9 block below).
-// 0.7.8: every quit-path hook dumps the captured stack (logQuitStack).
-// The first 10 moved from src/tracer_hooks.cpp; their tracer log lines stay
-// inside this file under #if KENSHI_IRONMAN_TRACER. Gate decisions are
-// logged unconditionally through klog ("GATE ..." lines) so the in-game test
-// run of scenario A-G can validate the state machine in release builds too.
+// Step 8.2 split of the former 1870-line TU: the Save & Quit machine and
+// the quit-path hooks live in gate_quit.cpp, the Step 6.5 modal boxes in
+// gate_ui.cpp; shared state is declared in ironman_gate_internal.h. The
+// Step-6 discovery diagnostics (logQuitStack, exitGame/restart/clearGUI/
+// cleanup hooks, logSaveQuitState) were removed - their findings live in
+// docs/DEVLOG.md.
 //
 // Session-start detection (verified against the Step 1 traces):
 //   - execute signal 4 (NEWGAME) ALWAYS starts a new session;
 //   - execute signals 2/3 (LOADGAME/IMPORTGAME) start one only while the
 //     title screen is up at the execute BEFORE point (au->titleScreen != 0,
 //     nulled mid-pipeline by deleteTitleScreen) or the _NV_show(true) flag.
-// Quit-to-menu is still unobserved: every decision line logs signal, delay,
-// the title pointer, the flag and the state so scenario F reveals the truth.
 //
 // All state lives on the main thread (execute/save/load run there); no mutex.
 
 #include "ironman_gate.h"
+#include "ironman_gate_internal.h"     // shared state decls (gate / gate_quit)
+#include "gate_quit.h"                 // Save & Quit machine (Step 8.2 split)
+#include "gate_ui.h"                   // modal boxes (Step 8.2 split)
 #include "ironman_passport.h"
 #include "ironman_passport_internal.h" // withTrailingSlash (joinDir dedup)
 #include "slot_name.h"                 // sanitizeLeaderName (Step 6.2b)
@@ -63,14 +58,6 @@
 #include <kenshi/Character.h>
 #include <kenshi/gui/TitleScreen.h>
 #include <kenshi/gui/ForgottenGUI.h>
-#include <kenshi/gui/MainBarGUI.h>
-#include <mygui/MyGUI_Gui.h>
-#include <mygui/MyGUI_Window.h>
-#include <mygui/MyGUI_TextBox.h>
-#include <mygui/MyGUI_Button.h>
-#include <mygui/MyGUI_Delegate.h>
-#include <mygui/MyGUI_InputManager.h>
-#include <mygui/MyGUI_Widget.h>
 #pragma warning(pop)
 
 #ifndef WIN32_LEAN_AND_MEAN
@@ -82,24 +69,13 @@
 #include <Windows.h>
 #include <string>
 #include <vector>
-#include <cstring> // memcmp (raw hook signature check)
 
 namespace ironman_gate {
 
-namespace {
-
 // ------------------------------------------------------------------ state
-
-enum GateState
-{
-    STATE_MAIN_MENU = 0,
-    STATE_LOADING,
-    STATE_IN_SESSION,
-    // Step 7 (0.8.0): death confirmed by the sensor. The player stays in the
-    // world watching (canonical Kenshi permadeath, owner 2026-12-13) - only
-    // ALL saving is blocked and the run is DEAD in the registry.
-    STATE_DEAD
-};
+// Definitions of the state declared in ironman_gate_internal.h (Step 8.2
+// split: plain namespace scope, no anonymous namespace - gate_quit.cpp
+// links against these; nothing is dllexport-ed, so they stay DLL-private).
 
 const char* stateName(GateState s)
 {
@@ -146,47 +122,6 @@ bool        s_pendingQuarantine = false;
 std::string s_quarantineDir;    // slot folder of the dead run
 std::string s_quarantineRunId;  // run_id of the dead run (R7 re-check)
 DWORD       s_quarantineSince = 0;
-
-// Step 6.1b (0.7.9): the deferred Save & Quit state machine. The 0.7.7/0.7.8
-// theory "shutDown is called from a MyGUI click dispatch by an unnamed
-// callback at 0x6EAA2C" was wrong on both counts: the stacks of
-// traces/step6_078_stack.txt show main() RETURNING first - shutDown runs
-// from CRT atexit (MSVCR100 -> handler 0x6EAA00 -> shutDown -> clearGUI) -
-// and the "mid-instruction" findings came from analysing the wrong file:
-// the process does not run the game dir's kenshi_x64.exe (1.0.68) but the
-// loader's RE_Kenshi\Kenshi_x64.exe ("Kenshi 1.0.65 - x64 (Newland)"), the
-// binary the RE_Kenshi RVA table Steam_1.0.65.br describes. Chain there:
-//   Esc menu "Quit" -> pause-menu confirmExit (0x913730): messageBox
-//     "Are you sure you want to exit?" (btn set 6, modal, callback)
-//   -> "Yes" = id 2 -> pause-menu onExitConfirmed(int) (0x913050):
-//     g_quit = 1 (byte 0x2132408), HUD "Exiting...."
-//   -> next Ogre frame callback (0x82AAF0): g_quit set -> (waits while
-//     SaveFileSystem::state > 0) world teardown, cleanup(full=1) at
-//     0x82AC18, return false -> Ogre loop ends -> main() returns -> exit.
-// Hook 18 = onExitConfirmed: with an active run the CONFIRMED quit is
-// consumed (g_quit stays 0, the exit chain never starts), the machine
-// issues the run save on the next world tick (STILL PAUSED, 0.7.10),
-// waits for the
-// passport finalizer, then re-issues the original (g_quit = 1) - the engine
-// quits on its next frame exactly like vanilla, with its own "wait for an
-// in-flight save" guard still in place.
-enum QuitPhase
-{
-    QUIT_NONE = 0,  // no deferred quit in flight
-    QUIT_ARMED,     // confirmed quit consumed, waiting for the next world tick
-    QUIT_SAVING,    // orig_save issued, waiting for the passport finalizer
-    QUIT_QUITTING   // save settled (or timed out) - re-issue the original
-};
-QuitPhase      s_quitPhase = QUIT_NONE;
-void*          s_quitSelf = 0;            // panel object captured at the click
-int            s_quitId   = 0;            // message box button id (2 = quit)
-DWORD          s_quitSince = 0;           // tick when QUIT_ARMED / QUIT_SAVING started
-bool           s_quitFinalizeSeen = false; // s_pendingFinalize went true once
-bool           s_quitSettled = false;     // the quit save completed (passport written)
-// Must exceed c_finalizeTimeoutMs (30 s): a first-ever save of a big base
-// needs its passport BEFORE the engine quits, otherwise the slot would be a
-// lock-less legacy save. The engine itself never abandons a write in flight.
-const DWORD    c_quitTimeoutMs = 45000;
 
 // Real on-disk target of the last save, captured by the saveGame hook
 // (location + name = the slot folder the passport must be written into).
@@ -297,140 +232,6 @@ void ensureRunSlotNamed(void* caller)
             "slot name NOT representable in ASCII - placeholder kept: \"%s\"",
             s_slotName.c_str());
     }
-}
-
-// Step 6.5 (0.7.2): custom modal box. The engine's ForgottenGUI::messageBox
-// turned out to be a DEBUG STUB (owner test 2026-12-12, traces
-// step6_msgbox_click_crash / step6_fix_verify): btn=0 draws a raw [0,0]
-// window with three A/B/C buttons, the click crashes, and our SEH probe
-// logged FAULT 0xc0000005. We build our own MyGUI window instead (the
-// KillButton example pattern): Kenshi_WindowCX + Kenshi_TextboxPaintedText
-// + Kenshi_Button1 on layer "Window", centered, modal via
-// InputManager::addWidgetModal. The 0.7.1 deferral lesson stays: widgets
-// are created/destroyed ONLY on the idle execute tick, never inside a MyGUI
-// event callback - the OK click just sets a flag.
-bool s_pendingBox = false;
-std::string s_pendingBoxText;
-MyGUI::Window* s_boxWindow = 0;   // live box (0 = none)
-bool s_boxDestroyPending = false; // set by the OK click, honored on the next idle tick
-
-void onBoxOkClick(MyGUI::Widget* sender)
-{
-    (void)sender; // never destroy widgets inside the click dispatch
-    s_boxDestroyPending = true;
-}
-
-// Plain workers doing the actual MyGUI work (no SEH here, so C++ objects
-// may live inside); the guarded* wrappers below call them under SEH.
-
-bool createBoxWindow(const std::string& message)
-{
-    MyGUI::Gui* g = MyGUI::Gui::getInstancePtr();
-    if (g == 0)
-        return false;
-    s_boxWindow = g->createWidgetReal<MyGUI::Window>("Kenshi_WindowCX",
-        0.32f, 0.34f, 0.36f, 0.26f, MyGUI::Align::Center, "Window",
-        "IronmanBox");
-    if (s_boxWindow == 0)
-        return false;
-    s_boxWindow->setCaption("Ironman");
-    MyGUI::TextBox* body = s_boxWindow->getClientWidget()
-        ->createWidgetReal<MyGUI::TextBox>("Kenshi_TextboxPaintedText",
-            0.05f, 0.05f, 0.9f, 0.62f, MyGUI::Align::Center, "IronmanBody");
-    if (body != 0)
-        body->setCaptionWithReplacing(message);
-    MyGUI::Button* ok = s_boxWindow->getClientWidget()
-        ->createWidgetReal<MyGUI::Button>("Kenshi_Button1",
-            0.35f, 0.72f, 0.3f, 0.22f, MyGUI::Align::Center, "IronmanOk");
-    if (ok != 0)
-    {
-        ok->setCaption("OK");
-        ok->eventMouseButtonClick += MyGUI::newDelegate(onBoxOkClick);
-    }
-    MyGUI::InputManager* im = MyGUI::InputManager::getInstancePtr();
-    if (im != 0)
-        im->addWidgetModal(s_boxWindow);
-    return true;
-}
-
-void destroyBoxWindow()
-{
-    if (s_boxWindow == 0)
-        return;
-    MyGUI::InputManager* im = MyGUI::InputManager::getInstancePtr();
-    if (im != 0)
-        im->removeWidgetModal(s_boxWindow);
-    MyGUI::Gui* g = MyGUI::Gui::getInstancePtr();
-    if (g != 0)
-        g->destroyWidget(s_boxWindow);
-    s_boxWindow = 0;
-}
-
-// SEH wrappers (no locals with destructors inside, C2712-safe): a fault in
-// the MyGUI calls becomes a GATE log line instead of a crash.
-int guardedCreateBox(const std::string& message)
-{
-    int code = 0;
-    __try
-    {
-        if (!createBoxWindow(message))
-            code = 1; // MyGUI::Gui singleton missing
-    }
-    __except (code = GetExceptionCode(), EXCEPTION_EXECUTE_HANDLER)
-    {
-    }
-    return code;
-}
-
-int guardedDestroyBox()
-{
-    int code = 0;
-    __try
-    {
-        destroyBoxWindow();
-    }
-    __except (code = GetExceptionCode(), EXCEPTION_EXECUTE_HANDLER)
-    {
-    }
-    return code;
-}
-
-// Called from the idle execute tick (deferred UI, 0.7.1 lesson).
-void showPendingMenuBox(void* caller)
-{
-    if (s_boxDestroyPending)
-    {
-        s_boxDestroyPending = false;
-        const int fault = guardedDestroyBox();
-        if (fault != 0)
-            klog::line(caller, "GATE", "menu box destroy FAULT 0x%x", fault);
-        else
-            klog::line(caller, "GATE", "menu box closed by the player");
-    }
-    if (s_boxWindow != 0)
-        return; // a box is already open; the pending text waits
-    if (!s_pendingBox || s_pendingBoxText.empty())
-        return;
-    s_pendingBox = false;
-    const std::string message(s_pendingBoxText);
-    s_pendingBoxText.clear();
-    const int code = guardedCreateBox(message);
-    if (code == 0)
-        klog::line(caller, "GATE", "menu box shown: \"%s\"", message.c_str());
-    else if (code == 1)
-        klog::line(caller, "GATE", "menu box skipped: MyGUI::Gui singleton missing");
-    else
-        klog::line(caller, "GATE",
-            "menu box create FAULT 0x%x (skin name rejected?); text was: \"%s\"",
-            code, message.c_str());
-}
-
-void menuMessageBox(const char* message)
-{
-    if (message == 0 || message[0] == '\0')
-        return;
-    s_pendingBoxText = message;
-    s_pendingBox = true;
 }
 
 // ------------------------------------------------------------------ Step 5
@@ -671,7 +472,7 @@ void startNewRun(void* caller, bool fromPauseMenu)
 void enterSession(void* caller)
 {
     s_state = STATE_IN_SESSION;
-    s_quitSettled = false; // no Save & Quit completed in this session yet
+    gate_quit::onSessionStart(); // reset the Save & Quit bookkeeping
     death_sensor::reset();
     resetAutoSaveContext();
     // The intro HUD message is deferred (c_introHudDelayMs): the game's own
@@ -1244,332 +1045,6 @@ void hook_title_show(TitleScreen* self, bool on)
     orig_title_show(self, on);
 }
 
-// Step 6.1a - quit-path discovery. exitGame moved here from the tracer
-// (gate 12 -> 13, tracer 19 -> 18, hub 1 = 32 total, D14 kept), restart is a
-// NEW hook (gate 13 -> 14, total 33). Both only log unconditionally ("GATE
-// QUIT" lines, visible in release builds too): the real quit-to-menu /
-// quit-to-desktop chains are still unobserved, so the first job of Step 6 is
-// to see which of these fire and in what order relative to shutDown (tracer)
-// and the SaveManager pipeline. No behaviour change until 6.1b.
-// 0.7.8: every quit-path hook dumps the captured stack (logQuitStack below,
-// declared above all its users - C3861 lesson).
-
-// 0.7.8: walk the stack from a quit-path hook and log every frame as
-// "module +offset" (exe frames = true RVAs). Discovery tool for the real
-// quit chain: callerRVA alone is meaningless when the caller is another
-// module (RE_Kenshi / KenshiExtender / CRT), which the 0.7.6 / 0.7.7
-// traces proved for cleanup / shutDown / clearGUI.
-void logQuitStack(const char* via)
-{
-    void* frames[16];
-    const USHORT n = CaptureStackBackTrace(0, 16, frames, 0);
-    for (USHORT i = 0; i < n; ++i)
-    {
-        HMODULE mod = 0;
-        char path[MAX_PATH] = "?";
-        unsigned long long off = 0;
-        if (GetModuleHandleExW(
-                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS
-                | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                (LPCWSTR)frames[i], &mod) && mod != 0)
-        {
-            GetModuleFileNameA(mod, path, MAX_PATH);
-            const char* base = path;
-            for (const char* p = path; *p != '\0'; ++p)
-                if (*p == '\\' || *p == '/')
-                    base = p + 1;
-            off = (unsigned long long)((char*)frames[i] - (char*)mod);
-            klog::line(0, "GATE QUIT", "%s stack[%u] %s +0x%I64x",
-                via, (unsigned)i, base, off);
-        }
-        else
-        {
-            klog::line(0, "GATE QUIT", "%s stack[%u] raw=0x%I64x (no module)",
-                via, (unsigned)i, (unsigned long long)frames[i]);
-        }
-    }
-}
-
-void (*orig_title_exitGame)(TitleScreen*, MyGUI::Widget*);
-void hook_title_exitGame(TitleScreen* self, MyGUI::Widget* sender)
-{
-    klog::line(_ReturnAddress(), "GATE QUIT",
-        "TitleScreen::exitGame this=%p sender=%p state=%s run=%d",
-        (void*)self, (void*)sender, stateName(s_state), s_runId.empty() ? 0 : 1);
-    logQuitStack("exitGame"); // 0.7.8: the real caller chain
-    orig_title_exitGame(self, sender);
-}
-
-void (*orig_gui_restart)(ForgottenGUI*);
-void hook_gui_restart(ForgottenGUI* self)
-{
-    klog::line(_ReturnAddress(), "GATE QUIT",
-        "ForgottenGUI::restart this=%p state=%s run=%d",
-        (void*)self, stateName(s_state), s_runId.empty() ? 0 : 1);
-    orig_gui_restart(self);
-}
-
-// 0.7.6: teardown-order diagnostics for the Save & Quit investigation.
-// resetGame / _clearAndDestroyGameWorldStuff / clearAndReset are already
-// covered by the tracer hooks (B7/B8/B10); these two bracket the GUI and
-// save-worker teardown around ForgottenGUI::shutDown. Log-only, one line
-// per event, release-safe.
-// 0.7.8: each quit-path hook also dumps the captured stack (logQuitStack)
-// because the callerRVA values proved to be from ANOTHER MODULE (garbage
-// after subtracting the exe base) - see the QuitPhase comment.
-
-void (*orig_gui_clearGUI)(ForgottenGUI*);
-void hook_gui_clearGUI(ForgottenGUI* self)
-{
-    klog::line(_ReturnAddress(), "GATE QUIT",
-        "ForgottenGUI::clearGUI this=%p state=%s run=%d",
-        (void*)self, stateName(s_state), s_runId.empty() ? 0 : 1);
-    logQuitStack("clearGUI"); // 0.7.8: the real caller chain
-    orig_gui_clearGUI(self);
-}
-
-void (*orig_sfs_cleanup)(SaveFileSystem*, bool);
-void hook_sfs_cleanup(SaveFileSystem* self, bool full)
-{
-    klog::line(_ReturnAddress(), "GATE QUIT",
-        "SaveFileSystem::cleanup this=%p full=%d state=%d busy=%d",
-        (void*)self, full ? 1 : 0,
-        (self != 0) ? (int)self->state : -1,
-        (self != 0) ? (self->busy() ? 1 : 0) : -1);
-    if (full) // the teardown pass (not a per-save reset): walk the stack
-        logQuitStack("cleanup"); // 0.7.8: earliest observed teardown event
-    orig_sfs_cleanup(self, full);
-}
-
-// Step 6.1b diagnostics: dump the SaveManager / SaveFileSystem state at the
-// Save & Quit phase transitions (called from the quit state machine in
-// onGameTick). Trace evidence (traces/step6_cyrillic_fail.txt, 0.7.3): the
-// delay=1 (arming) AND the delay=0 (performing, runs saveGame) execute both
-// come from the world tick 0x7880b6 - save() itself never performs the
-// save. The 0.7.7 protocol relies on exactly that: the engine's own tick
-// execute performs the deferred Save & Quit save.
-void logSaveQuitState(const char* phase)
-{
-    SaveManager* sm = SaveManager::getSingleton();
-    SaveFileSystem* sfs = SaveFileSystem::getSingleton();
-    GameWorld* gw = ou;
-    const int signal = sm ? sm->signal : -1;
-    const int flags  = sm ? sm->flags  : -1;
-    const int delay  = sm ? sm->delay  : -1;
-    const char* name = (sm && !sm->name.empty()) ? sm->name.c_str() : "";
-    const char* loc  = (sm && !sm->location.empty()) ? sm->location.c_str() : "";
-    const int pausedGame = (gw != 0) ? (gw->paused != 0 ? 1 : 0) : -1;
-    const int pausedGui  = (gui != 0 && gui->isPaused()) ? 1 : 0;
-    const int busy   = sfs ? (sfs->busy() ? 1 : 0) : -1;
-    const int state  = sfs ? (int)sfs->state : -1;
-    klog::line(0, "GATE QUIT",
-        "Save & Quit %s: signal=%d flags=0x%x delay=%d name=\"%s\" "
-        "location=\"%s\" paused(game=%d gui=%d) sfs(busy=%d state=%d)",
-        phase, signal, flags, delay, name, loc, pausedGame, pausedGui,
-        busy, state);
-}
-
-// Step 6.1b, hook 15 (moved from the tracer). shutDown is the LAST hook on
-// every exit path (traces step6_quitA/B). 0.7.7: shutDown NO LONGER saves -
-// the 0.7.6 trace (traces/step6_076_quit.txt) proved that by the time
-// shutDown runs the engine has already destroyed the save pipeline
-// (SaveFileSystem::cleanup full=1 fires ~200 ms EARLIER, in the Ogre frame
-// callback) and every engine call made there faults 0xc0000005. 0.7.9: the
-// stacks (traces/step6_078_stack.txt) completed the picture - main() has
-// already RETURNED when shutDown runs (it is a CRT atexit handler), so no
-// world tick and no save can follow it. The save lives on the world tick via
-// the quit state machine (QuitPhase) and shutDown only logs (and warns when
-// an unsaved run reaches it through a path without a confirmation: Alt-F4 /
-// Esc on the title screen set the same engine flag without Save & Quit).
-void (*orig_guiShutDown)(ForgottenGUI*);
-void hook_guiShutDown(ForgottenGUI* self)
-{
-    klog::line(_ReturnAddress(), "GATE QUIT",
-        "ForgottenGUI::shutDown this=%p state=%s run=%d phase=%d",
-        (void*)self, stateName(s_state), s_runId.empty() ? 0 : 1,
-        (int)s_quitPhase);
-    logQuitStack("shutDown"); // 0.7.8: the real caller chain
-    if (s_state == STATE_IN_SESSION && !s_runId.empty() && s_quitPhase == QUIT_NONE
-        && !s_quitSettled)
-    {
-        // Exit path without a Save & Quit (Alt-F4 / window close): main()
-        // has already returned, SaveFileSystem::cleanup(full=1) has already
-        // run - saving here is impossible. Log and pass on.
-        s_nextAutoSaveAt = 0;
-        klog::line(_ReturnAddress(), "GATE QUIT",
-            "shutDown with an unsaved run and no quit confirmation seen (Alt-F4?): "
-            "Save & Quit skipped - the engine itself saves nothing on exit");
-    }
-    orig_guiShutDown(self);
-}
-
-// ------------------------------------------------------------------ 0.7.9
-// Hook 18: the confirmed-quit handler (see the QuitPhase comment for the
-// chain). pause-menu onExitConfirmed(int) is a non-virtual member function
-// that is not an SDK symbol, and it lives in the binary the RE_Kenshi loader
-// actually runs: RE_Kenshi\Kenshi_x64.exe ("Kenshi 1.0.65 - x64 (Newland)",
-// PE TimeDateStamp 0x65D604D7, SizeOfImage 0x232C000, MD5 DF4A5A7E...).
-// NOT the game dir's kenshi_x64.exe (1.0.68, different code layout).
-// Pinned raw address + byte signatures (target: that binary only):
-const DWORD        k_quitConfirmRva     = 0x913050; // function start (.pdata 0x913050..0x9130E3)
-//   cmp edx,2 ; jne ret ; sub rsp,68h
-const unsigned char k_quitConfirmSig[]  = { 0x83,0xFA,0x02, 0x0F,0x85,0x88,0x00,0x00,0x00,
-                                            0x48,0x83,0xEC,0x68 };
-const DWORD        k_quitFlagRva        = 0x2132408; // engine quit flag (byte)
-const DWORD        k_frameFlagTestRva   = 0x82AB58;  // Ogre frame callback: test of that flag
-//   cmp byte ptr [rip+19078A9h],0   (rip target = 0x2132408)
-const unsigned char k_frameFlagTestSig[] = { 0x80,0x3D,0xA9,0x78,0x90,0x01,0x00 };
-const DWORD        k_frameCleanupRva    = 0x82AC16;  // ... mov dl,1 ; call cleanup(full=1)
-const unsigned char k_frameCleanupSig[] = { 0xB2,0x01, 0xE8,0xE3,0xC3,0x81,0xFF };
-
-// SEH wrappers (C2712-safe: no C++ objects inside). Another module's memory
-// is read, a mismatch must never crash the game. 1 = match, 0 = mismatch,
-// -1 = fault while reading.
-int exeIdentityMatches(const unsigned char* base)
-{
-    int code = 0;
-    __try
-    {
-        const IMAGE_DOS_HEADER* dos = (const IMAGE_DOS_HEADER*)base;
-        const IMAGE_NT_HEADERS* nt = (const IMAGE_NT_HEADERS*)(base + dos->e_lfanew);
-        if (nt->FileHeader.TimeDateStamp == 0x65D604D7
-            && nt->OptionalHeader.SizeOfImage == 0x232C000)
-            code = 1;
-    }
-    __except (code = -1, EXCEPTION_EXECUTE_HANDLER)
-    {
-    }
-    return code;
-}
-
-int bytesMatch(const unsigned char* at, const unsigned char* expected, size_t size)
-{
-    int code = 0;
-    __try
-    {
-        code = (memcmp(at, expected, size) == 0) ? 1 : 0;
-    }
-    __except (code = -1, EXCEPTION_EXECUTE_HANDLER)
-    {
-    }
-    return code;
-}
-
-// base + k_quitConfirmRva when the running exe is the analysed binary,
-// otherwise 0 (ErrorLog says why; Save & Quit stays disabled and the game
-// quits vanilla).
-void* quitConfirmAddress()
-{
-    const unsigned char* base = (const unsigned char*)GetModuleHandleW(NULL);
-    if (base == 0 || exeIdentityMatches(base) != 1)
-    {
-        ErrorLog("KenshiIronMan gate: Save & Quit DISABLED - unexpected Kenshi binary "
-                 "(analysed: RE_Kenshi\\Kenshi_x64.exe, TimeDateStamp 0x65D604D7, "
-                 "SizeOfImage 0x232C000).");
-        return 0;
-    }
-    if (bytesMatch(base + k_quitConfirmRva, k_quitConfirmSig, sizeof(k_quitConfirmSig)) != 1
-        || bytesMatch(base + k_frameFlagTestRva, k_frameFlagTestSig, sizeof(k_frameFlagTestSig)) != 1
-        || bytesMatch(base + k_frameCleanupRva, k_frameCleanupSig, sizeof(k_frameCleanupSig)) != 1)
-    {
-        ErrorLog("KenshiIronMan gate: Save & Quit DISABLED - quit handler signature "
-                 "mismatch (RVA 0x913050 / 0x82AB58 / 0x82AC16): another Kenshi build.");
-        return 0;
-    }
-    return (void*)(base + k_quitConfirmRva);
-}
-
-// void onExitConfirmed(int id) (pause-menu quit confirmation): rcx = the
-// panel object (unused by the original), edx = the message box button id.
-// id 2 ("Yes") sets the engine quit flag and shows "Exiting...."; every
-// other id returns immediately (vanilla no-op).
-typedef void (*QuitConfirmFn)(void* self, int id);
-QuitConfirmFn orig_titleExitConfirmed = 0;
-
-void hook_titleExitConfirmed(void* self, int id)
-{
-    if (id != 2)
-    {
-        orig_titleExitConfirmed(self, id); // other buttons: vanilla no-op
-        return;
-    }
-    klog::line(_ReturnAddress(), "GATE QUIT",
-        "quit confirmed (id=%d) this=%p state=%s run=%d phase=%d",
-        id, self, stateName(s_state), s_runId.empty() ? 0 : 1, (int)s_quitPhase);
-    if (s_state != STATE_IN_SESSION || s_runId.empty() || !rosterReady())
-    {
-        // Nothing to save: main menu, legacy session, or character creation
-        // (the roster is still empty - scenario F) -> vanilla quit.
-        if (s_state == STATE_IN_SESSION && !s_runId.empty())
-            klog::line(_ReturnAddress(), "GATE QUIT",
-                "quit passed through: no roster yet (character creation) - no save");
-        orig_titleExitConfirmed(self, id);
-        return;
-    }
-    if (s_quitPhase != QUIT_NONE)
-    {
-        // A second confirmation while Save & Quit is in flight. Consumed:
-        // the engine quit would tear the save pipeline down mid-write.
-        klog::line(_ReturnAddress(), "GATE QUIT",
-            "quit confirmation while Save & Quit is in flight (phase=%d) - ignored",
-            (int)s_quitPhase);
-        return;
-    }
-    s_quitSelf = self;
-    s_quitId = id;
-    s_quitSince = GetTickCount();
-    s_quitFinalizeSeen = false;
-    s_quitSettled = false;
-    s_quitPhase = QUIT_ARMED; // consumed: g_quit stays 0, the save runs on the tick
-    klog::line(_ReturnAddress(), "GATE QUIT",
-        "quit CONFIRMED and consumed - Save & Quit armed (save on the next world tick)");
-}
-
-// Plain workers (C2712-safe): re-issue the consumed confirmation (the
-// original sets the engine quit flag + HUD "Exiting...."; the engine quits
-// on its next frame callback) and, if that ever faults, the flag alone.
-void fireQuitWorker()
-{
-    if (orig_titleExitConfirmed != 0)
-        orig_titleExitConfirmed(s_quitSelf, s_quitId);
-}
-
-int guardedFireQuit()
-{
-    int code = 0;
-    __try
-    {
-        fireQuitWorker();
-    }
-    __except (code = GetExceptionCode(), EXCEPTION_EXECUTE_HANDLER)
-    {
-    }
-    return code;
-}
-
-int guardedSetQuitFlag()
-{
-    int code = 0;
-    __try
-    {
-        unsigned char* flag = (unsigned char*)GetModuleHandleW(NULL) + k_quitFlagRva;
-        *flag = 1;
-    }
-    __except (code = GetExceptionCode(), EXCEPTION_EXECUTE_HANDLER)
-    {
-    }
-    return code;
-}
- 
-// 0.7.10 (owner decision, 2026-12-12): the Save & Quit save now runs with
-// the game PAUSED (the vanilla pause-menu save state) instead of unpausing
-// for the save duration - the world must not run unattended while the exit
-// save is in flight. The 0.7.5/0.7.6 unpause machinery (GameWorld::
-// userPause(false) + getPausePanel()->removeWidgetModal/setVisible) is
-// removed as dead code: the 0.7.9 root cause proved the 0.7.4/0.7.5 fault
-// was the save running at shutDown (CRT atexit, pipeline destroyed), not
-// the paused state itself; on a live world tick a GUI-paused save is the
-// exact state the vanilla pause-menu manual save runs in.
 // ------------------------------------------------------------------ install
 
 int addOneHook(const char* name, void* target, void* detour, void** original)
@@ -1578,99 +1053,15 @@ int addOneHook(const char* name, void* target, void* detour, void** original)
     return hook_install::add("gate", name, target, detour, original);
 }
 
-} // namespace
-
 void onGameTick()
 {
     // ------------------------------------------------------------------
-    // Step 6.1b (0.7.7): deferred Save & Quit state machine (see the
-    // QuitPhase comment above). Runs FIRST: while a quit is in flight no
-    // other tick business (intro HUD / periodic timer) may interfere.
-    if (s_quitPhase == QUIT_ARMED)
-    {
-        if (s_state == STATE_DEAD)
-        {
-            // 7.1b.4 race: the squad died while the quit was armed - skip
-            // the exit save (a dead run never writes) and quit as-is.
-            klog::line(0, "GATE QUIT",
-                "Save & Quit: run is DEAD - skipping the exit save");
-            s_quitPhase = QUIT_QUITTING;
-        }
-        else
-        {
-        s_nextAutoSaveAt = 0; // the periodic timer is moot now
-        SaveManager* sm = SaveManager::getSingleton();
-        if (sm != 0 && !s_slotName.empty())
-        {
-            ensureRunSlotNamed(0); // Step 6.2 (before the first saveGame)
-            // 0.7.10: no unpause - the save runs in the engine's pause-menu
-            // save state, the world stays frozen during the exit save.
-            // Player feedback: the game is saving, then exits.
-            s_lastHudTick = GetTickCount() - c_hudThrottleMs; // bypass the throttle
-            hud("Ironman: saving before quit...");
-            logSaveQuitState("tick before save");
-            if (!s_saveAuthorized) // reuse a periodic autosave in flight
-            {
-                orig_save(sm, s_slotName, true);
-                s_saveAuthorized = true;
-            }
-            s_quitSince = GetTickCount();
-            s_quitPhase = QUIT_SAVING;
-            klog::line(0, "GATE QUIT",
-                "Save & Quit: save issued on the world tick (slot \"%s\") - "
-                "the engine tick execute will perform it",
-                s_slotName.c_str());
-        }
-        else
-        {
-            klog::line(0, "GATE QUIT",
-                "Save & Quit: SaveManager unavailable - quitting without a save");
-            s_quitPhase = QUIT_QUITTING;
-        }
-        }
-    }
-    else if (s_quitPhase == QUIT_SAVING)
-    {
-        if (s_pendingFinalize)
-            s_quitFinalizeSeen = true;
-        // Settled = the passport finalizer ran to completion (it cleared
-        // s_pendingFinalize again). Timeout = give up and quit anyway.
-        const bool settled = (s_quitFinalizeSeen && !s_pendingFinalize);
-        if (settled || GetTickCount() - s_quitSince > c_quitTimeoutMs)
-        {
-            s_quitSettled = settled;
-            klog::line(0, "GATE QUIT",
-                "Save & Quit: save settled%s (passport=%d) - quitting",
-                settled ? "" : " by TIMEOUT", s_passportWritten ? 1 : 0);
-            s_quitPhase = QUIT_QUITTING;
-        }
-    }
-
-    if (s_quitPhase == QUIT_QUITTING)
-    {
-        // 0.7.9: re-issue the consumed confirmation. The phase is reset
-        // FIRST (nothing may re-enter the machine), and no other tick
-        // business follows: the original sets the engine quit flag and the
-        // engine quits on its next frame callback - exactly like vanilla.
-        s_quitPhase = QUIT_NONE;
-        s_saveAuthorized = false;
-        s_nextAutoSaveAt = 0;
-        klog::line(0, "GATE QUIT",
-            "Save & Quit: re-issuing the quit confirmation (settled=%d passport=%d)",
-            s_quitSettled ? 1 : 0, s_passportWritten ? 1 : 0);
-        const int fault = guardedFireQuit();
-        if (fault != 0)
-        {
-            // The original only writes a byte and shows a HUD message; if
-            // even that faulted, set the engine flag ourselves (same byte,
-            // verified by k_frameFlagTestSig).
-            const int flagFault = guardedSetQuitFlag();
-            klog::line(0, "GATE QUIT",
-                "quit re-issue FAULT 0x%x - engine quit flag set directly (fault 0x%x)",
-                fault, flagFault);
-        }
+    // Step 6.1b: deferred Save & Quit state machine (gate_quit.cpp). Runs
+    // FIRST: while a quit is in flight no other tick business (intro HUD /
+    // periodic timer) may interfere. The tick is consumed when the quit
+    // confirmation was re-issued - the engine quits on its next frame.
+    if (gate_quit::onQuitTick())
         return;
-    }
 
     // ------------------------------------------------------------------
     // Step 7.1a: permadeath trigger. The sensor polls BEFORE this hook
@@ -1840,28 +1231,9 @@ bool install()
         (void*)KenshiLib::GetRealAddress(&TitleScreen::_NV_show), (void*)hook_title_show, (void**)&orig_title_show);
     failures += addOneHook("SaveManager::updateAutoSave",
         (void*)KenshiLib::GetRealAddress(&SaveManager::updateAutoSave), (void*)hook_updateAutoSave, (void**)&orig_updateAutoSave);
-    // Step 6.1a quit-path discovery (see hook comments above).
-    failures += addOneHook("TitleScreen::exitGame",
-        (void*)KenshiLib::GetRealAddress(&TitleScreen::exitGame), (void*)hook_title_exitGame, (void**)&orig_title_exitGame);
-    failures += addOneHook("ForgottenGUI::restart",
-        (void*)KenshiLib::GetRealAddress(&ForgottenGUI::restart), (void*)hook_gui_restart, (void**)&orig_gui_restart);
-    // Step 6.1b Save & Quit (moved from the tracer).
-    failures += addOneHook("ForgottenGUI::shutDown",
-        (void*)KenshiLib::GetRealAddress(&ForgottenGUI::shutDown), (void*)hook_guiShutDown, (void**)&orig_guiShutDown);
-    // 0.7.6 teardown-order diagnostics (log-only, see hook comments).
-    failures += addOneHook("ForgottenGUI::clearGUI",
-        (void*)KenshiLib::GetRealAddress(&ForgottenGUI::clearGUI), (void*)hook_gui_clearGUI, (void**)&orig_gui_clearGUI);
-    failures += addOneHook("SaveFileSystem::cleanup",
-        (void*)KenshiLib::GetRealAddress(&SaveFileSystem::cleanup), (void*)hook_sfs_cleanup, (void**)&orig_sfs_cleanup);
-    // 0.7.9: hook 18 = the confirmed-quit handler, raw address (not an SDK
-    // symbol) in the binary the RE_Kenshi loader runs. Verified in memory
-    // first: a mismatch is an ErrorLog and Save & Quit stays disabled (the
-    // other hooks are unaffected; counted as a failure so the log shows it).
-    void* quitConfirm = quitConfirmAddress();
-    if (quitConfirm != 0)
-        failures += addOneHook("pause-menu onExitConfirmed(int) [raw RVA 0x913050]",
-            quitConfirm, (void*)hook_titleExitConfirmed, (void**)&orig_titleExitConfirmed);
-    else
+    // Step 8.2 split: quit-path hooks (ForgottenGUI::shutDown + the raw
+    // 0.7.9 onExitConfirmed hook) live in gate_quit.cpp.
+    if (!gate_quit::installQuitHooks())
         ++failures;
 
     return failures == 0;

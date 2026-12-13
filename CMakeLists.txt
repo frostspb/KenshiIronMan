@@ -13,7 +13,9 @@
 # VS2022 MSBuild has no redirect stubs for those legacy toolsets.
 cmake_minimum_required(VERSION 3.24)
 
-project(KenshiIronMan VERSION 0.1.0 LANGUAGES CXX)
+# Keep VERSION in sync with KENSHI_IRONMAN_VERSION_STRING in src/version.h
+# (the string may carry a "-rcN" suffix).
+project(KenshiIronMan VERSION 1.0.0 LANGUAGES CXX)
 
 # ---------------------------------------------------------------- hard requirements
 if(NOT MSVC)
@@ -85,6 +87,8 @@ add_library(KenshiIronMan SHARED
     src/ironman/death_sensor.cpp
     src/ironman/ironman_passport.cpp
     src/ironman/ironman_gate.cpp
+    src/ironman/gate_quit.cpp
+    src/ironman/gate_ui.cpp
     src/ironman/slot_name.cpp
     src/tracer/tracer_hooks.cpp
     src/tracer/tracer_state.cpp)
