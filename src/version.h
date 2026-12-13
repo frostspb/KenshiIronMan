@@ -83,7 +83,7 @@
 // the CONFIRMED quit is consumed, the QuitPhase machine saves on the world
 // tick, waits for the passport and re-issues the original - the engine
 // then quits exactly like vanilla on its next frame.
-#define KENSHI_IRONMAN_VERSION_STRING "0.8.1-permadeath"
+#define KENSHI_IRONMAN_VERSION_STRING "0.9.0-dev"
 // 0.8.1-permadeath: REAL slot quarantine (owner confirmation 2026-12-13
 // after the dry-run PASS, traces/step7_080_dead.txt / step7_080_reload.txt):
 // c_quarantineDryRun = false. Two fixes from that trace: (1) the death

@@ -77,21 +77,30 @@ endif()
 
 # ---------------------------------------------------------------- plugin
 add_library(KenshiIronMan SHARED
-    src/dllmain.cpp
-    src/plugin.cpp
-    src/klog.cpp
-    src/tick.cpp
-    src/death_sensor.cpp
-    src/ironman_passport.cpp
-    src/ironman_gate.cpp
-    src/tracer_hooks.cpp
-    src/tracer_state.cpp)
+    src/core/dllmain.cpp
+    src/core/plugin.cpp
+    src/core/klog.cpp
+    src/core/tick.cpp
+    src/core/hook_install.cpp
+    src/ironman/death_sensor.cpp
+    src/ironman/ironman_passport.cpp
+    src/ironman/ironman_gate.cpp
+    src/ironman/slot_name.cpp
+    src/tracer/tracer_hooks.cpp
+    src/tracer/tracer_state.cpp)
 
 set_target_properties(KenshiIronMan PROPERTIES
     PREFIX ""          # -> KenshiIronMan.dll
     OUTPUT_NAME "KenshiIronMan")
 
+# Step 8.2 restructure: flat src/ split into core/ (loader, logging, tick hub),
+# ironman/ (gameplay logic) and tracer/ (Step 1 log-only hooks). Headers keep
+# flat #include "name.h" style, so every module root is on the include path.
 target_include_directories(KenshiIronMan PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/src"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/core"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/ironman"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/tracer"
     "${KENSHILIB_SDK_DIR}/Include"
     "${BOOST_ROOT_DIR}")
 
@@ -175,3 +184,35 @@ if(KENSHI_DIR)
         COMMENT "Installing the mod into ${KENSHI_DIR}/mods/KenshiIronMan (close the game first)"
         VERBATIM)
 endif()
+
+# ---------------------------------------------------------------- unit tests (Step 8.2)
+# Pure-logic tests (no Kenshi SDK / no game): a hand-rolled CHECK harness
+# (VC10 C++0x subset - gtest/catch would need a newer toolset) over the
+# engine-free modules slot_name (transliteration) and ironman_passport
+# (FNV-1a-64 checksums, registry line parsing, quarantine naming).
+# The test executable links the SAME TUs as the plugin, so the tests pin
+# down the shipped code, not a copy.
+enable_testing()
+
+add_executable(ironman_tests
+    tests/test_main.cpp
+    src/ironman/slot_name.cpp
+    src/ironman/ironman_passport.cpp)
+
+target_include_directories(ironman_tests PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/src"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/ironman")
+
+target_compile_definitions(ironman_tests PRIVATE
+    WIN32_LEAN_AND_MEAN
+    NOMINMAX
+    _CRT_SECURE_NO_WARNINGS
+    WIN32
+    _WINDOWS
+    UNICODE
+    _UNICODE)
+
+target_compile_options(ironman_tests PRIVATE /W4)
+target_link_libraries(ironman_tests PRIVATE ole32) # ironman_passport: CoCreateGuid
+
+add_test(NAME ironman_tests COMMAND ironman_tests)

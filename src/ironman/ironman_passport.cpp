@@ -7,6 +7,7 @@
 // A reader can therefore only ever observe the old or the new complete file.
 
 #include "ironman_passport.h"
+#include "ironman_passport_internal.h"
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -22,7 +23,9 @@
 
 namespace ironman_passport {
 
-namespace {
+// Step 8.1b: the helpers below (widen..splitFields, declared in
+// ironman_passport_internal.h) are at namespace scope so the unit tests
+// can link them; everything after splitFields stays TU-local.
 
 // Paths and lock content are plain ASCII (GUID hex, digits, '-'; slot names
 // are transliterated to ASCII by ensureRunSlotNamed since Step 6.2b), so a
@@ -226,6 +229,12 @@ void splitFields(const std::string& line, std::vector<std::string>& fields)
     }
 }
 
+// Step 8.1b: the pure helpers above (declared in ironman_passport_internal.h)
+// left the anonymous namespace so the unit tests can link them; everything
+// below (runStatusLookup and later helpers) stays TU-local.
+
+namespace {
+
 // Shared registry scan: returns the status of the FIRST line whose
 // matchIndex-th '|'-field equals value. matchIndex 0 = run_id, 2 = slot.
 ironman_passport::RunStatus runStatusLookup(int matchIndex, const std::string& value)
@@ -282,6 +291,42 @@ ironman_passport::RunStatus runStatusLookup(int matchIndex, const std::string& v
 }
 
 } // namespace
+
+// --- Step 8.1b: quarantine naming, extracted pure -------------------------
+// 0.8.1: _dead_<name>, or _dead_<name>-2, -3, ... when an earlier dead
+// run already owns that name (a repeated leader name used to make the
+// quarantine skip forever). 999 corpses of one slot name = give up.
+const unsigned c_maxQuarantineVariants = 999;
+
+std::string quarantineTargetName(const std::string& parent,
+                                 const std::string& name, unsigned variant)
+{
+    std::string target = parent + "\\_dead_" + name;
+    if (variant > 1)
+    {
+        char suffix[16];
+        _snprintf_s(suffix, sizeof(suffix), _TRUNCATE, "-%u", variant);
+        target += suffix;
+    }
+    return target;
+}
+
+std::string firstFreeQuarantineTarget(const std::string& parent,
+                                      const std::string& name,
+                                      bool (*exists)(const std::string& target, void* ctx),
+                                      void* ctx, std::string* lastTried)
+{
+    for (unsigned variant = 1;; ++variant)
+    {
+        const std::string target = quarantineTargetName(parent, name, variant);
+        if (lastTried != 0)
+            *lastTried = target;
+        if (!exists(target, ctx))
+            return target;
+        if (variant >= c_maxQuarantineVariants)
+            return std::string();
+    }
+}
 
 std::string newRunId()
 {
@@ -426,6 +471,13 @@ ironman_passport::RunStatus runStatusBySlot(const std::string& slot)
     return runStatusLookup(2, slot);
 }
 
+// exists() predicate for firstFreeQuarantineTarget: real disk check
+// (anything with attributes counts as taken, file or folder).
+bool pathExistsOnDisk(const std::string& path, void*)
+{
+    return GetFileAttributesW(widen(path).c_str()) != INVALID_FILE_ATTRIBUTES;
+}
+
 int quarantineSlotFolder(const std::string& saveDir, const std::string& runId,
                          bool dryRun, std::string* targetOut,
                          unsigned long* lastError)
@@ -455,27 +507,18 @@ int quarantineSlotFolder(const std::string& saveDir, const std::string& runId,
     const std::string parent = saveDir.substr(0, slash);
     const std::string name = saveDir.substr(slash + 1);
 
-    // 0.8.1: _dead_<name>, or _dead_<name>-2, -3, ... when an earlier dead
-    // run already owns that name (a repeated leader name used to make the
-    // quarantine skip forever). 999 corpses of one slot name = give up.
-    const unsigned c_maxVariants = 999;
-    std::string target;
-    for (unsigned variant = 1;; ++variant)
-    {
-        target = parent + "\\_dead_" + name;
-        if (variant > 1)
-        {
-            char suffix[16];
-            _snprintf_s(suffix, sizeof(suffix), _TRUNCATE, "-%u", variant);
-            target += suffix;
-        }
-        if (targetOut != 0)
-            *targetOut = target;
-        if (GetFileAttributesW(widen(target).c_str()) == INVALID_FILE_ATTRIBUTES)
-            break; // free name
-        if (variant >= c_maxVariants)
-            return 4;
-    }
+    // 0.8.1 (Step 8.1b: naming extracted to firstFreeQuarantineTarget):
+    // _dead_<name>, or _dead_<name>-2, -3, ... when an earlier dead run
+    // already owns that name; 999 corpses of one slot name = give up (4).
+    std::string lastTried;
+    const std::string target = firstFreeQuarantineTarget(parent, name,
+                                                         pathExistsOnDisk, 0, &lastTried);
+    // targetOut mirrors the pre-8.1b behavior: the chosen target, or the
+    // 999th (given-up) candidate on code 4.
+    if (targetOut != 0)
+        *targetOut = target.empty() ? lastTried : target;
+    if (target.empty())
+        return 4;
 
     if (dryRun)
         return 1;

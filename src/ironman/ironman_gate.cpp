@@ -37,7 +37,10 @@
 
 #include "ironman_gate.h"
 #include "ironman_passport.h"
+#include "ironman_passport_internal.h" // withTrailingSlash (joinDir dedup)
+#include "slot_name.h"                 // sanitizeLeaderName (Step 6.2b)
 #include "klog.h"
+#include "hook_install.h"
 #include "death_sensor.h"
 
 #if KENSHI_IRONMAN_TRACER
@@ -234,14 +237,11 @@ bool rosterReady()
 }
 
 // dir + separator + name, tolerating a missing/extra trailing separator.
+// Step 8.1b dedup: delegates to ironman_passport::withTrailingSlash (the
+// former second, identical separator-normalization implementation).
 std::string joinDir(const std::string& dir, const std::string& name)
 {
-    if (dir.empty())
-        return name;
-    const char last = dir[dir.size() - 1];
-    if (last == '\\' || last == '/')
-        return dir + name;
-    return dir + "\\" + name;
+    return ironman_passport::withTrailingSlash(dir) + name;
 }
 
 // ------------------------------------------------------------------ Step 6 helpers
@@ -252,17 +252,11 @@ std::string joinDir(const std::string& dir, const std::string& name)
 // so no folder rename is ever needed (approved design 2026-12-12). The final
 // name is PURE ASCII (see 6.2b below); if nothing usable is left, the
 // timestamp placeholder stays.
-// Transliteration table for Cyrillic -> Latin (Step 6.2b): indices 0..31 =
-// U+0410..U+043F style upper А..Я, 32..63 = lower а..я; Ё/ё handled inline
-// (U+0401/0451). Hard sign (Ъ/ъ) and soft sign (Ь/ь) map to "" (dropped).
-const char* const k_cyrillicLatin[64] = {
-    "A",  "B",  "V",  "G",  "D",  "E",  "Zh", "Z",  "I",  "Y",  "K",  "L",
-    "M",  "N",  "O",  "P",  "R",  "S",  "T",  "U",  "F",  "H",  "Ts", "Ch",
-    "Sh", "Sch", "",   "Y",  "",   "E",  "Yu", "Ya",
-    "a",  "b",  "v",  "g",  "d",  "e",  "zh", "z",  "i",  "y",  "k",  "l",
-    "m",  "n",  "o",  "p",  "r",  "s",  "t",  "u",  "f",  "h",  "ts", "ch",
-    "sh", "sch", "",   "y",  "",   "e",  "yu", "ya"
-};
+// Step 6.2b (2026-12-12, traces/step6_cyrillic_fail.txt): CP_ACP slot
+// names are rejected by the engine's save path (the game shows "could
+// not save the game" and SaveFileSystem hangs on exit). The slot name
+// must be pure ASCII - Cyrillic is transliterated to Latin etc. by
+// slot_name::sanitizeLeaderName (Step 8.1b extraction, unit-tested).
 
 void ensureRunSlotNamed(void* caller)
 {
@@ -280,50 +274,11 @@ void ensureRunSlotNamed(void* caller)
         return;
     Character* leader = chars[0];
 
-    // Step 6.2b (2026-12-12, traces/step6_cyrillic_fail.txt): CP_ACP slot
-    // names are rejected by the engine's save path (the game shows "could
-    // not save the game" and SaveFileSystem hangs on exit). The slot name
-    // must be pure ASCII: Cyrillic code points are transliterated to Latin
-    // (Vasya-style, official-ish passport-less scheme), everything else
-    // passes the [A-Za-z0-9_-] filter, and an empty result falls back to
-    // the timestamp placeholder that startNewRun() already put in s_slotName.
-    const std::string& raw = leader->displayName;
-
-    // 1) UTF-8 -> UTF-16, strict (MB_ERR_INVALID_CHARS): a bad sequence
-    //    fails the whole conversion -> placeholder, never a half-decode.
-    int wlen = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
-        raw.data(), (int)raw.size(), NULL, 0);
-    std::string ascii;
-    if (wlen > 0)
-    {
-        std::vector<wchar_t> wide((size_t)wlen);
-        MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
-            raw.data(), (int)raw.size(), &wide[0], wlen);
-
-        // 2) Code point -> Latin. Case follows the input ("Вася" -> "Vasya").
-        for (int i = 0; i < wlen && ascii.size() < 24; ++i)
-        {
-            const wchar_t c = wide[i];
-            const char* t = 0;
-            if ((c >= 0x0410 && c <= 0x044F))     // А..я (no Ё)
-                t = k_cyrillicLatin[c >= 0x0430 ? c - 0x0430 + 32
-                                                : c - 0x0410];
-            else if (c == 0x0401) t = "Yo";       // Ё
-            else if (c == 0x0451) t = "yo";       // ё
-            if (t != 0)
-            {
-                for (const char* p = t; *p != '\0' && ascii.size() < 24; ++p)
-                    ascii.push_back(*p);
-                continue;
-            }
-            if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
-                || (c >= '0' && c <= '9') || c == '_' || c == '-')
-                ascii.push_back((char)c);
-            else if (c == ' ')
-                ascii.push_back('_'); // keep word separation readable
-            // everything else (other scripts, punctuation) is dropped
-        }
-    }
+    // Step 8.1b: transliteration/filter moved to slot_name::sanitizeLeaderName
+    // (unit-tested). Empty result = invalid UTF-8 or nothing left after the
+    // filter; a bad sequence fails the whole conversion -> placeholder, never
+    // a half-decode.
+    const std::string ascii = slot_name::sanitizeLeaderName(leader->displayName);
 
     if (!ascii.empty())
     {
@@ -1619,10 +1574,8 @@ int guardedSetQuitFlag()
 
 int addOneHook(const char* name, void* target, void* detour, void** original)
 {
-    if (KenshiLib::AddHook(target, detour, original) == KenshiLib::SUCCESS)
-        return 0;
-    ErrorLog(std::string("KenshiIronMan gate: hook FAILED: ").append(name).c_str());
-    return 1;
+    // Step 8.1b dedup: shared installer (src/core/hook_install), owner tag "gate".
+    return hook_install::add("gate", name, target, detour, original);
 }
 
 } // namespace

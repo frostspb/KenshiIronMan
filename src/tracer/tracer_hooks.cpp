@@ -10,6 +10,7 @@
 
 #include "tracer_internal.h"
 #include "tracer.h"
+#include "hook_install.h"
 
 #pragma warning(push)
 #pragma warning(disable: 4100 4127 4482 4481 4512 4091 4005)
@@ -242,11 +243,8 @@ void hook_kortMainloop(KingOfRenderThread* self, float time)
 
 int addOneHook(const char* name, void* target, void* detour, void** original)
 {
-    if (KenshiLib::AddHook(target, detour, original) == KenshiLib::SUCCESS)
-        return 0;
-    // ErrorLog / DebugLog are free functions declared in Debug.h (no KenshiLib namespace).
-    ErrorLog(std::string("KenshiIronMan tracer: hook FAILED: ").append(name).c_str());
-    return 1;
+    // Step 8.1b dedup: shared installer (src/core/hook_install), owner tag "tracer".
+    return hook_install::add("tracer", name, target, detour, original);
 }
 
 } // namespace

@@ -12,6 +12,7 @@
 #if KENSHI_IRONMAN_TRACER
 
 #include "tracer_internal.h"
+#include "game_text.h"
 
 #pragma warning(push)
 #pragma warning(disable: 4100 4127 4482 4481 4512 4091 4005)
@@ -76,21 +77,9 @@ const unsigned c_maxKeyDumps = 3;
 
 // ------------------------------------------------------------------ helpers
 
-// Reads a std::string that lives in game memory into a fixed buffer.
-// Only POD fields of the VS2010 std::string layout are touched (0x28 bytes).
-bool readGameString(const std::string* s, char* dst, size_t cap)
-{
-    if (dst == 0 || cap == 0)
-        return false;
-    dst[0] = '\0';
-    if (s == 0)
-        return false;
-    const char* p = s->c_str();
-    if (p == 0)
-        return false;
-    strncpy_s(dst, cap, p, _TRUNCATE);
-    return true;
-}
+// Reads a std::string that lives in game memory into a fixed buffer
+// (Step 8.1b dedup: shared game_text::readGameString in src/core/game_text.h).
+using game_text::readGameString;
 
 // POD snapshot collected under the SEH guard; formatted outside of it.
 struct SnapshotData
