@@ -39,6 +39,10 @@ Version **1.0.0**.
 
 ## Installation
 
+Download the archive from the [Nexus Mods page](https://www.nexusmods.com/kenshi/mods/2336) or the
+[GitHub Releases](https://github.com/frostspb/KenshiIronMan/releases) page. Both Vortex / Mod Organizer 2
+and manual installation are supported: pick the `ModManager` archive for a mod manager, `Manual` otherwise.
+
 1. Install the RE_Kenshi loader into the Kenshi directory and start the game once to confirm it loads.
 2. Copy `KenshiIronMan.dll` into `<Kenshi>\mods\KenshiIronMan\`, next to the shipped
    `KenshiIronMan.mod` and `RE_Kenshi.json` (both live in `mod/` in this repository).

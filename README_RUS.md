@@ -41,6 +41,11 @@ C++-плагин для **Kenshi**, превращающий игру в стр�
 
 ## Установка
 
+Скачайте архив со [страницы на Nexus Mods](https://www.nexusmods.com/kenshi/mods/2336) или со
+[страницы релизов GitHub](https://github.com/frostspb/KenshiIronMan/releases). Поддерживаются и
+автоматическая установка через Vortex / Mod Organizer 2, и ручная: для менеджера берите архив
+`ModManager`, для ручной установки - `Manual`.
+
 1. Установите загрузчик RE_Kenshi в папку Kenshi и запустите игру один раз, чтобы убедиться, что он работает.
 2. Скопируйте `KenshiIronMan.dll` в `<Kenshi>\mods\KenshiIronMan\`, рядом с файлами
    `KenshiIronMan.mod` и `RE_Kenshi.json` (оба лежат в `mod/` этого репозитория).
