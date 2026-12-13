@@ -34,6 +34,7 @@
 #include "ironman_passport.h"
 #include "ironman_passport_internal.h" // withTrailingSlash (joinDir dedup)
 #include "slot_name.h"                 // sanitizeLeaderName (Step 6.2b)
+#include "newgame_mode.h"              // v1.1.0 New Game checkbox request
 #include "klog.h"
 #include "hook_install.h"
 #include "death_sensor.h"
@@ -50,6 +51,9 @@
 #include <core/Functions.h> // KenshiLib::AddHook / GetRealAddress
 #include <kenshi/Globals.h>
 #include <kenshi/SaveManager.h>
+#include <kenshi/SaveInfo.h> // full type: the Step 4 hooks read name/location
+                             // outside the tracer blocks; with KENSHI_IRONMAN_TRACER=OFF
+                             // it no longer arrives via tracer_internal.h
 #include <kenshi/SaveFileSystem.h>
 #include <kenshi/GameWorld.h>
 #include <kenshi/KingOfRenderThread.h>
@@ -469,6 +473,27 @@ void startNewRun(void* caller, bool fromPauseMenu)
         s_runId.c_str(), s_slotName.c_str());
 }
 
+// v1.1.0: New Game with the Ironman checkbox UNCHECKED. Vanilla session,
+// exactly the legacy model (D17 / 4.2): no passport, no registry entry, no
+// rule enforcement, no modal - the player asked for it explicitly.
+void startVanillaSession(void* caller)
+{
+    s_runId.clear();
+    s_slotName.clear();
+    s_slotFinal = true;
+    s_createdUtc.clear();
+    s_passportWritten = false;
+    s_saveAuthorized = false;
+    s_pendingFinalize = false;
+    s_introHudAt = 0;
+    s_saveDir.clear();
+    resetAutoSaveContext();
+    s_state = STATE_LOADING;
+    death_sensor::reset();
+    klog::line(caller, "GATE",
+        "NEWGAME: vanilla session requested (Ironman unchecked) - no rules");
+}
+
 void enterSession(void* caller)
 {
     s_state = STATE_IN_SESSION;
@@ -812,7 +837,13 @@ void hook_execute(SaveManager* self)
         {
             if (signalBefore == 4) // NEWGAME from the pause menu: allowed
             {
-                startNewRun(caller, true);
+                // v1.1.0: the scenario-screen checkbox is honored here too
+                // (the window shows while a session runs, au->titleScreen
+                // is deleted but the _NV_show cache finds it); default ON.
+                if (newgame_mode::consumeForMenuNewGame())
+                    startNewRun(caller, true);
+                else
+                    startVanillaSession(caller);
             }
             else if (signalBefore == 1) // SAVEGAME
             {
@@ -865,8 +896,12 @@ void hook_execute(SaveManager* self)
             if (signalBefore == 4)
             {
                 // Pause-menu New Game is the player's own way out of a dead
-                // run (no quit-to-menu exists): starts a fresh run.
-                startNewRun(caller, true);
+                // run (no quit-to-menu exists): starts a fresh run - or a
+                // vanilla session if the checkbox is unchecked (v1.1.0).
+                if (newgame_mode::consumeForMenuNewGame())
+                    startNewRun(caller, true);
+                else
+                    startVanillaSession(caller);
             }
             else
             {
@@ -884,7 +919,13 @@ void hook_execute(SaveManager* self)
         {
             if (signalBefore == 4) // NEWGAME: always a new session
             {
-                startNewRun(caller, false);
+                // v1.1.0: the scenario-screen checkbox decides Ironman vs
+                // vanilla (BEGIN captured the state in newgame_mode; the
+                // default ON covers every path that never saw a checkbox).
+                if (newgame_mode::consumeForMenuNewGame())
+                    startNewRun(caller, false);
+                else
+                    startVanillaSession(caller);
             }
             else if (signalBefore == 2 || signalBefore == 3)
             {
@@ -945,6 +986,7 @@ void hook_execute(SaveManager* self)
     if (self && s_state == STATE_LOADING && self->signal == 0)
         enterSession(_ReturnAddress());
     showPendingMenuBox(_ReturnAddress());
+    newgameUiTick(_ReturnAddress()); // v1.1.0 checkbox lifecycle
 }
 
 // SaveManager::updateAutoSave (Step 5, hook 12, moved from tracer_hooks):
@@ -968,7 +1010,11 @@ void hook_updateAutoSave(SaveManager* self)
         }
         return; // original NOT called
     }
+#if KENSHI_IRONMAN_TRACER
+    // Tracer-only: the pre-call value feeds the reset log line below
+    // (declared inside the guard so TRACER=OFF has no unused local, C4189).
     const float timerBefore = self ? self->autoSaveTimer : 0.0f;
+#endif
     orig_updateAutoSave(self);
 #if KENSHI_IRONMAN_TRACER
     if (self && self->autoSaveTimer != timerBefore)
@@ -1234,6 +1280,9 @@ bool install()
     // Step 8.2 split: quit-path hooks (ForgottenGUI::shutDown + the raw
     // 0.7.9 onExitConfirmed hook) live in gate_quit.cpp.
     if (!gate_quit::installQuitHooks())
+        ++failures;
+    // v1.1.0: NewGameWindow::newGameStart (BEGIN) - the checkbox capture.
+    if (!installNewGameUiHook())
         ++failures;
 
     return failures == 0;

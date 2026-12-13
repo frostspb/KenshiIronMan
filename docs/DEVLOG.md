@@ -577,3 +577,202 @@ is in and enforced. **v1.0.0 = 1.0.0-rc1 code with the version string bumped** i
   DEAD; F5, pause-menu Save/Load, Save & Quit, quarantine and the dead-slot reload are covered.
 - Follow-ups from 8.1 stay open by design: the "deferred (paused/busy)" timer line, the interval echo and
   level-gating the verbose per-poll sensor / tracer lines.
+
+## v1.1.0-dev (2026-12-13): Ironman Mode checkbox on the New Game screen
+
+**Scope.** v1.0.0 forced every run created from the title screen into the Ironman model: the passport,
+the save blocking and the permadeath quarantine were unconditional. v1.1.0 makes that a player choice -
+the New Game scenario screen gets an "Ironman Mode" checkbox (default ON). Unchecked = a plain vanilla
+session (the legacy model of D17: no passport, no rules, no modal), checked = the existing behaviour.
+
+**Screen layout (NewGameWindow, engine side).** The start-scenario screen is `NewGameWindow`
+(`kenshi/gui/NewGameWindow.h`). In session the instance hangs off `au->titleScreen->newGameWindow`
+(`TitleScreen` + 0xD0, `au->titleScreen` = `KingOfRenderThread` + 0x20). The window's `BaseLayout` sits
+at +0x30, so its root widget `mMainWidget` is `NewGameWindow+0x38` (skin `Kenshi_FloatingPanelSkin`,
+layer `Window`). The scenario detail rows live in `startInfo` (a `DatapanelGUI*` at +0xD8) and are
+**rebuilt on every scenario switch** - parenting anything there loses it on the next click.
+
+**Checkbox.** MyGUI has **no `CheckBox` widget class**: the engine draws tick boxes with a plain
+`MyGUI::Button` carrying skin `Kenshi_TickBoxSkin` (35x33, `*_checked` sub-skins) and toggles it manually,
+exactly like the engine's own `DataPanelLine_CheckBox` (`setStateSelected(!getStateSelected())` - the
+button does **not** self-toggle, the owner of the widget must flip it). The plugin therefore creates its
+own `Button` with that skin plus a `Kenshi_GenericTextBoxFlat` label "Ironman Mode", both parented to
+`mMainWidget` (survives scenario switches) at the free slot left of the `BeginButton`, relative
+(0.015, 0.895, 0.073, 0.072). Widgets are created with `createWidgetReal<T>(skin, floats, Align, name)`
+(no layer argument) and destroyed only via `Gui::destroyWidget` on an idle tick - never inside a MyGUI
+event dispatch, which would tear down the widget that is currently dispatching.
+
+**Control-flow finding (why the checkbox needs a detour).** The `BeginButton` handler is
+`NewGameWindow::newGameStart(MyGUI::Widget*)` (GOG RVA 0x915C50 / Steam 0x916530, KenshiLib function
+index 5145). The title-screen route bypasses `SaveManager::execute` completely:
+
+```
+BeginButton -> NewGameWindow::newGameStart
+            -> ForgottenGUI::setLoading(true)
+            -> SaveManager::newGame(startsData[currentStart]->stringID)   // stringID at GameData+0x58
+            -> (no execute signal; newGame itself drives the load)
+```
+
+`TitleScreen::newGame` is `no_addr` in KenshiLib, so it cannot be hooked. The only place where the
+checkbox state can be captured together with the live tick state is the `newGameStart` detour itself.
+
+**Implementation.**
+
+- `src/ironman/newgame_mode.{h,cpp}` - new pure TU (no engine headers, unit-testable): holds the
+  requested mode, default ON, one-shot `armBegin()` / `consumeForMenuNewGame()` (consumption clears the
+  arm flag, so a stale click cannot leak into a later run), `setFromCheckbox` / `peekRequested` /
+  `reset()`; the mode is reset whenever the New Game window is recreated.
+- New detour on `NewGameWindow::newGameStart` (hook 14 -> 15; the stale `all 18 hooks installed` literal
+  in `src/core/plugin.cpp` is fixed to 15). The detour arms `newgame_mode` with the current checkbox
+  state and then calls the original exactly once.
+- `SaveManager::execute` signal 4 in `MAIN_MENU` now branches: `startNewRun` (passport + rules + registry,
+  the v1.0.0 path) vs `startVanillaSession` (legacy model, D17). Signal 4 thrown from **IN_SESSION or
+  DEAD** (the pause-menu "New Game") is deliberately **not** branched: that route always starts an Ironman
+  run, because a vanilla run must not appear inside an ironman session.
+- Checkbox lifecycle in `gate_ui.cpp` `newgameUiTick()` on the idle execute tick: create when the
+  `NewGameWindow` becomes visible, destroy when it hides or is rebuilt; both wrapped in SEH and never run
+  from inside a MyGUI dispatch.
+- 5 new unit tests (`testNewgameMode()`) in `tests/test_main.cpp`: default ON, armed false value wins over
+  the default, consumption is one-shot, `reset()` restores the default, arm + reset does not leave a stale
+  request. Suite total is now 61 checks (54 in v1.0.0 + the new group), 0 failures.
+
+**Version.** `src/version.h` = `1.1.0-dev`, `CMakeLists.txt` `PROJECT(VERSION)` = 1.1.0 (kept in sync per
+the header comment).
+
+**Deploy.** `KenshiIronMan.dll` 154624 B installed to the mod folder; build zero-warning on MSVC v100 x64.
+
+### Fix round 1 (traces step9_110_checkbox1/2)
+
+**Trace findings.**
+
+- (a) **Checkbox caption overlapped `BEGIN`.** The free slot chosen in the original layout,
+  relative (0.015, 0.895, 0.073, 0.072), is only ~11 % wide: the "Ironman Mode" label ran into the
+  `BeginButton` starting at x = 0.2691. The bottom row of `Kenshi_NewGamePanel` simply has no room
+  for an inline tick + label.
+- (b) **Pause-menu New Game runs with `au->titleScreen == NULL`.** The title screen is destroyed
+  during a live session, so when New Game is started from the pause menu the process has no
+  `TitleScreen` / `newGameWindow` pointer to walk (`title=0x0` in the execute log). The title-screen
+  lifecycle never recreated the checkbox, so nothing was rendered - and because the widget never
+  existed, the fallback path always armed Ironman regardless of the intended player choice.
+- (c) **Destroy FAULT storm (`0xe06d7363`, MyGUI C++ exception, ~6700 lines per log).**
+  `destroyWidget` was called on widgets whose parent window had already been torn down by the engine.
+  The throw happened **before** the cached widget pointers were cleared, so the idle execute tick
+  retried the same destroy every frame and flooded the log.
+
+**Fixes.**
+
+- `createNgWidgets` now **reworks the panel once per `NewGameWindow` instance** instead of dropping a
+  checkbox into the cramped bottom row. `shiftNgBottomRow` reads the real child coordinates via
+  `Widget::getCoord` (an `ICroppedRectangle` accessor, parent-relative), moves every direct child whose
+  top starts in the bottom quarter (`ADVANCED` / `BEGIN` / `CANCEL` plus their backing widgets) down by
+  **32 px**, grows `mMainWidget` by 32 px, and caches the freed strip. The centered tick + label row is
+  computed **in pixels against the grown panel** and then converted to parent-relative floats, so the
+  caption no longer collides with `BEGIN`.
+- `destroyNgWidgets` now **zeroes the widget pointers BEFORE calling `destroyWidget`**. If the engine
+  has already destroyed the parent, the resulting fault can no longer leave dangling pointers and the
+  idle tick stops retrying (kills the FAULT storm).
+- New detour on `NewGameWindow::_NV_show(bool)` caches the live window instance, so the checkbox also
+  renders when New Game is opened from the **pause menu** (`au->titleScreen == NULL`). An `ngwVisible()`
+  SEH probe invalidates the cache whenever the engine has torn the window down.
+- The `IN_SESSION` and `DEAD` `SaveManager::execute` **signal-4** branches now also honour the checkbox
+  (`startNewRun` vs `startVanillaSession`), matching the `MAIN_MENU` branch, instead of unconditionally
+  forcing an Ironman run.
+- **Hook count 15 -> 16.**
+
+### Fix round 2 (traces step9_110_v2)
+
+**Finding.** The checkbox was still never created. The freed strip had been measured as the gap between
+the lowest **unshifted** child and the shifted row: at 1920x1200 that band was only **9 px** tall
+(y 511..520), because a background/description backing widget overlaps the old bottom-row area (its
+bottom is 511, while the advanced top row moves to 488). The 33 px tick did not fit into the 9 px strip,
+so the `createWidgetReal` call was rejected on every frame (5108 `skipped` log lines, zero MyGUI widget
+calls actually issued).
+
+**Fix.** The checkbox row now takes the bottom row's **old** place `[minShiftedTop, +shift)` instead of
+the thin inter-row gap: the backing widget sits behind by Z-order (our widgets are created last and are
+therefore drawn on top), exactly the way the engine's own buttons always did. The shift was increased
+32 -> 40 px so the 33 px tick fits with a margin. Skip logging is throttled to a single line per window
+open, and the skip reasons are now split (no parent vs bad strip geometry) via `s_ngCreateCode`.
+
+### Fix round 3 (traces step9_110_v3)
+
+**Findings** (real log read from the game dir; `traces/step9_110_v3.txt` itself was accidentally a copy of `RE_Kenshi.ini`, so the run was diagnosed from the deployed plugin log):
+
+- (a) **Round-2 placement put the checkbox row above `Advanced`.** The row was inserted into the bottom row's old place, which sits above the `ADVANCED` button, so for long scenarios (e.g. "Dead Cat") the last description text line runs right into the tick + label - a visible collision.
+- (b) **The pause-menu New Game does not open the scenario window via `NewGameWindow::_NV_show`.** The v3 log has no `reworked`/`created` lines for that window and the cached instance stayed `title=0x0` (the engine reaches the window through a different internal call). With the cache empty the checkbox never drew on the pause-menu path, and `newGameStart` fell back to the default `requested=1` (Ironman): a player who unchecked the box and restarted from the pause menu still got an Ironman run.
+- (c) The one-shot destroy `FAULT 0xe06d7363` line at window teardown is **expected** - the widget pointers are zeroed before `destroyWidget`, so it is a single line, not a storm (the round-1 fix holds).
+
+**Fixes.**
+
+- (1) **Layout.** `ADVANCED` stays at its original place; only `BEGIN`/`CANCEL` shift down by **36 px** (threshold `0.86*H`: `Begin` top `0.8818*H`, `Cancel` top `0.9182*H`) and the panel grows by 36 px. The checkbox row now sits in the strip between `Advanced`'s bottom and the moved `BEGIN` top (`[maxUnshiftedBottom, minShiftedTop+shift)`), i.e. below Advanced and above the buttons, clear of the description text.
+- (2) **Window capture.** Two more detours - `NewGameWindow::setVisible(bool)` and `NewGameWindow::showWindow(MyGUI::Widget*)` - cache the instance on show, so the pause-menu open path is covered regardless of which internal call the engine uses (one of `_NV_show` / `setVisible` / `showWindow` sits on every open path).
+- (3) **Hook count 16 -> 18.**
+
+### Cosmetic polish round 4 (owner smoke v4 passed)
+
+- **Caption skin.** The "Ironman Mode" label skin was switched from `Kenshi_GenericTextBoxFlat` to
+  `Kenshi_TextBoxEmptySkin`. `Kenshi_GenericTextBoxFlat` carries a `SubSkin` border ring (the gray plate);
+  its 26 px text inset clipped the caption vertically on the smaller pause-menu window. `Kenshi_TextBoxEmptySkin`
+  is the engine-validated plain-text label skin (used by the "PAUSED" / loading screens): its `SubSkin` points
+  at a blank atlas region, so it draws text with no plate. Height is set to 26.
+- **Caption colour.** The `EmptySkin` `SimpleText` state colour is black, so the label colour is overridden to
+  light parchment `(0.87, 0.84, 0.78)`.
+- **Text width measurement.** The caption width is measured via the glyph-advance sum
+  (`FontManager::getDefaultFont` -> `IFont::getGlyphInfo(ch)->advance`); the SDK `TextBox::getTextSize` is a stub
+  that returns zero for `SimpleText` skins. A `~12 px` per ASCII character fallback is used when the font is
+  unavailable.
+- **Composition centering.** The "[v] + Ironman Mode" composition is now centered on the `BEGIN` button's
+  horizontal center instead of the panel center. That center is captured in `shiftNgBottomRow` as the widest
+  shifted child (the panel center is the fallback).
+
+### Cosmetic polish round 5 - caption skin (owner screenshot)
+
+- **Caption invisible.** The round-4 caption skin `Kenshi_TextBoxEmptySkin` produced a widget that rendered nothing: an unknown or non-rendering skin name in `createWidgetReal<T>(skin, ...)` fails silently (no exception, just an invisible widget). A skin cannot be borrowed from an existing label either - `MyGUI::Widget` exposes no `getSkinName()` in the SDK headers (only `ResourceSkin::getSkinName()`).
+- **Fix.** The caption uses `Kenshi_TextboxPaintedText` (the skin of the Step 6.5 modal boxes). Fixed sizes: tick 24x24, caption 130x28, `Align::Left | Align::VCenter`. The glyph-advance measurement of round 4 (`measureTextWidth`, the `FontManager` / `IFont` / `FontData` includes) was removed.
+
+### Layout round 6 - the whole bottom block moves down
+
+- **Owner screenshot.** `AdvancedButton` overlapped the description panel's lower edge and the last description line ran into the button.
+- **Fix (`shiftNgBottomRow`).** Panel +76 px (`c_ngShiftPx` 36 + new `c_ngBlockShift` 40); Advanced +40; BEGIN/CANCEL +76 (36 + 40); the checkbox band = [moved Advanced bottom, moved BEGIN top]. The Advanced anchor is the highest direct child `Button` in [0.75 H, 0.86 H) (`getTypeName() == "Button"`), fallback 0.8 H.
+
+### Layout round 7 - the stretched description box, row centering
+
+- **Root cause.** `Kenshi_NewGamePanel.layout` (`<game>/data/gui/layout/`, MyGUI layout format 3.2.0): the description box is an **unnamed direct child** of the root (type `Widget`, skin `Kenshi_GenericTextBox`, `position_real="0.00868056 0.161818 0.979167 0.623636"`, `align="Stretch"`) with `DescriptionPanel` (`PanelEmpty`, Stretch) inside. A stretched child grows with every pixel its parent grows, so the +76 px panel grow moved the box bottom ~27 px past the moved Advanced button (the vanilla gap is only 0.0145 H, about 9 px at 1920x1200).
+- **Layout tree** (relative `left top width height`): Root `Kenshi_FloatingPanelSkin` `0 0 0.3 0.509259`, align Default, layer `Window`; `LeftButton` / `RightButton` (SpeedArrow skins, y 0.0655); `lbChooseBeginning` (TextBox `Kenshi_TextboxPaintedText`); `TitleTextBox` (`Kenshi_GenericTextBoxFlat`); description box > `DescriptionPanel`; `AdvancedButton` `0.295139 0.8 0.364583 0.0636364`; `BeginButton` `0.269097 0.881818 0.416667 0.1`; `CancelButton` `0.809028 0.918182 0.173611 0.0636364`. Every button is `align="Default"`.
+- **Fix.** `findNgDescriptionBox()` picks the largest direct child with `getAlign().isVStretch()` (geometric fallback: the largest box-shaped child above the Advanced anchor). The box is capped with explicit target geometry: bottom = moved Advanced top - `c_ngDescGapPx` (14 px), then `setAlign(HStretch)` drops the Bottom flag (horizontal stretch kept). The shrink is computed, not fixed: the owner's estimate was `height -= 44 px`; the target computes to ~41 px at 1920x1200, stays exact on the smaller pause-menu window and does not depend on when the engine applies the stretch.
+- **MyGUI API facts (SDK headers).** `Widget::setAlign(Align)` / `getAlign()` / `getTypeName()`; no `getSkinName()`. `Align` is a bitmask: `Left = 1`, `Right = 2`, `Top = 4`, `Bottom = 8`, center = no bits; `HStretch = Left | Right`, `VStretch = Top | Bottom`, `Default = Left | Top`.
+- **Row centering.** The caption renders ~96 px wide inside its 130 px box, so the box-math center put the visible "[v] Ironman Mode" ~17 px left of the BEGIN axis. `c_ngRowNudgePx = 16` moves the row onto the axis.
+- **Owner check.** Layout approved by the owner (round 7 screenshot check).
+
+### Final state (v1.1.0) - supersedes the early statements of this section
+
+- Widgets: `MyGUI::Button` (`Kenshi_TickBoxSkin`, 24x24) + `TextBox` "Ironman Mode" (`Kenshi_TextboxPaintedText`, 130x28), parented to `mMainWidget`, created / destroyed on the idle execute tick only.
+- Panel geometry is applied once per `NewGameWindow` instance (`s_ngLayoutShiftFor`): panel +76, Advanced +40, BEGIN/CANCEL +76, description box capped 14 px above Advanced, checkbox row between Advanced and BEGIN on the BEGIN axis.
+- **Both routes honor the checkbox:** `execute` signal 4 in MAIN_MENU, IN_SESSION and DEAD branches into `startNewRun` vs `startVanillaSession` (the "IN_SESSION / DEAD always Ironman" statement above was replaced in fix round 3).
+- Pause-menu route: `au->titleScreen == 0` during a session, so the window instance is cached through the `NewGameWindow::_NV_show` / `setVisible` / `showWindow` detours; the `ngwVisible()` SEH probe drops a stale cache.
+- Gate detours: 18. Unit tests: 61 checks, 0 failures.
+
+## v1.1.0 release (2026-12-13)
+
+**Version.** `src/version.h` = `1.1.0` (`PROJECT(VERSION)` in `CMakeLists.txt` was already 1.1.0 - only the version string carried the `-dev` suffix).
+
+**Release configuration repaired (`KENSHI_IRONMAN_TRACER=OFF`).** The first release build failed with 14 errors: `hook_load_info` and `hook_import` (Step 4) read `SaveInfo::name` / `SaveInfo::location` outside the `#if KENSHI_IRONMAN_TRACER` blocks, while the full type reached the translation unit only transitively through `tracer_internal.h`, which is included under the guard (C2027 "use of undefined type 'SaveInfo'"). The second attempt left one warning: `timerBefore` in `hook_updateAutoSave` was read only inside a tracer block (C4189). Fixes in `src/ironman/ironman_gate.cpp`: an explicit `#include <kenshi/SaveInfo.h>`; the local moved into the guard. The OFF configuration had been unbuildable since Step 4 (2026-12-11).
+
+**Finding: v1.0.0 was published with the tracer compiled in.** A byte scan of the v1.0.0 DLL inside the Nexus `Manual` archive (same byte size as the GitHub asset) finds the tracer-only literal `TitleScreen::_CONSTRUCTOR`. The published 1.0.0 binaries therefore contain the Step 1 log-only tracer, contrary to D11 / D12. Functionally harmless (every tracer detour calls the original), but those binaries install extra detours and write verbose `RE_Kenshi_log.txt` files. v1.1.0 is the first release actually built without the tracer.
+
+**Release build.** Separate build directory; the dev directory (`build/ninja-v100`, tracer ON) stays untouched:
+
+```
+cmake -S . -B build/ninja-v100-release -G Ninja -DCMAKE_BUILD_TYPE=Release -DKENSHI_IRONMAN_TRACER=OFF
+cmake --build build\ninja-v100-release
+ctest --test-dir build\ninja-v100-release
+```
+(run inside the `SetEnv.cmd /x64 /release` environment; `-DKENSHI_DIR=<Kenshi dir>` enables the `deploy` target).
+
+Zero warnings, `ironman_tests`: 61 checks, 0 failures. Identity checks on the binary: the tracer-only literal is absent, the version literal is `1.1.0` (no `-dev`). `KenshiIronMan.dll` 132 608 B, SHA-256 `8647B5748F84E9E9A6B2E23DF5321D89D80B239ABC1BD20B8AEDAFDAEF4953AE` (a dev build with the tracer is ~159 KB).
+
+**Release checklist additions.** Build in `build/ninja-v100-release` with the tracer OFF; probe the DLL bytes for a tracer-only literal and the version string before packaging; hand the release binary to the owner for an in-game smoke, because the OFF configuration had never run in-game.
+
+**Owner smoke of the release binary before publishing:** PASS (owner, 2026-12-13, release binary, `TRACER=OFF`): startup line `KenshiIronMan 1.1.0 loaded`; New Game with the checkbox ON = Ironman run (welcome message, Esc -> Quit exit save); New Game with the checkbox OFF = vanilla session with working manual Save/Load; New Game from the pause menu honors the checkbox; menu Load of an Ironman run.
+
+**Packaging (same layout as v1.0.0).** GitHub asset `KenshiIronMan-v1.1.0.zip` = the Manual archive: `mods/KenshiIronMan/{KenshiIronMan.dll, KenshiIronMan.mod, RE_Kenshi.json}` + `README.md` + `README_RUS.md`. Nexus: `KenshiIronMan-v1.1.0-Manual.zip` (as above) and `KenshiIronMan-v1.1.0-ModManager.zip` (`KenshiIronMan/...` at the archive root) plus an updated `nexus_description_bbcode.txt`.

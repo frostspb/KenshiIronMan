@@ -15,4 +15,13 @@ namespace ironman_gate
     // Creates/destroys the pending box. Called from the idle execute tick
     // (signal == 0) only.
     void showPendingMenuBox(void* caller);
+
+    // v1.1.0: the "Ironman Mode" tick box on the New Game scenario screen.
+    // Installs the NewGameWindow::newGameStart (BEGIN) detour that captures
+    // the checkbox state into newgame_mode. False = hook FAILED.
+    bool installNewGameUiHook();
+
+    // v1.1.0: checkbox lifecycle. Called from the idle execute tick only
+    // (widgets are created/destroyed there, never inside MyGUI dispatch).
+    void newgameUiTick(void* caller);
 }

@@ -11,6 +11,8 @@
 //   splitFields / findValue / parseStatus / trimEol - registry/lock parsing.
 //   widen / narrow / withTrailingSlash - path + string helpers.
 //   quarantineTargetName / firstFreeQuarantineTarget - _dead_<slot> naming.
+//   newgame_mode - the v1.1.0 Ironman/vanilla checkbox request state
+//                  (default ON, one-shot BEGIN capture, reset semantics).
 
 #include <stdio.h>
 #include <string>
@@ -18,6 +20,7 @@
 
 #include "slot_name.h"
 #include "ironman_passport_internal.h"
+#include "newgame_mode.h"
 
 // ------------------------------------------------------------------ harness
 
@@ -225,6 +228,44 @@ static void testQuarantineNames()
     CHECK_STR(lastTried, "C:\\saves\\_dead_Slot-3");
 }
 
+// ------------------------------------------------------------------ newgame_mode
+
+static void testNewgameMode()
+{
+    // Order matters: the module is stateful (like a checkbox session).
+    newgame_mode::reset();
+
+    // 1. No BEGIN ever armed: the default request is Ironman ON (v1.0.0
+    //    behaviour preserved for every path without a checkbox).
+    CHECK_INT(newgame_mode::consumeForMenuNewGame() ? 1 : 0, 1);
+
+    // 2. Unchecked + BEGIN -> vanilla, one-shot.
+    newgame_mode::setFromCheckbox(false);
+    newgame_mode::armBegin();
+    CHECK_INT(newgame_mode::peekRequested() ? 1 : 0, 0); // armed value, not default
+    CHECK_INT(newgame_mode::consumeForMenuNewGame() ? 1 : 0, 0);
+    CHECK_INT(newgame_mode::consumeForMenuNewGame() ? 1 : 0, 1); // consumed
+
+    // 3. Checked + BEGIN -> ironman.
+    newgame_mode::setFromCheckbox(true);
+    newgame_mode::armBegin();
+    CHECK_INT(newgame_mode::consumeForMenuNewGame() ? 1 : 0, 1);
+
+    // 4. Unchecked but Cancel (no BEGIN): reset() returns to the default.
+    newgame_mode::setFromCheckbox(false);
+    newgame_mode::reset();
+    CHECK_INT(newgame_mode::consumeForMenuNewGame() ? 1 : 0, 1);
+
+    // 5. Unchecked, BEGIN, then the window is re-opened before execute:
+    //    reset() clears the stale pending request (fresh default).
+    newgame_mode::setFromCheckbox(false);
+    newgame_mode::armBegin();
+    newgame_mode::reset();
+    CHECK_INT(newgame_mode::consumeForMenuNewGame() ? 1 : 0, 1);
+
+    newgame_mode::reset(); // leave clean for any later test run
+}
+
 // ------------------------------------------------------------------ main
 
 int main()
@@ -235,6 +276,7 @@ int main()
     testParsing();
     testPathHelpers();
     testQuarantineNames();
+    testNewgameMode();
 
     printf("ironman_tests: %d checks, %d failures\n", s_checks, s_failures);
     return s_failures == 0 ? 0 : 1;

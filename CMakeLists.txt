@@ -15,7 +15,7 @@ cmake_minimum_required(VERSION 3.24)
 
 # Keep VERSION in sync with KENSHI_IRONMAN_VERSION_STRING in src/version.h
 # (the string may carry a "-rcN" suffix).
-project(KenshiIronMan VERSION 1.0.0 LANGUAGES CXX)
+project(KenshiIronMan VERSION 1.1.0 LANGUAGES CXX)
 
 # ---------------------------------------------------------------- hard requirements
 if(NOT MSVC)
@@ -89,6 +89,7 @@ add_library(KenshiIronMan SHARED
     src/ironman/ironman_gate.cpp
     src/ironman/gate_quit.cpp
     src/ironman/gate_ui.cpp
+    src/ironman/newgame_mode.cpp
     src/ironman/slot_name.cpp
     src/tracer/tracer_hooks.cpp
     src/tracer/tracer_state.cpp)
@@ -201,7 +202,8 @@ enable_testing()
 add_executable(ironman_tests
     tests/test_main.cpp
     src/ironman/slot_name.cpp
-    src/ironman/ironman_passport.cpp)
+    src/ironman/ironman_passport.cpp
+    src/ironman/newgame_mode.cpp)
 
 target_include_directories(ironman_tests PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/src"
