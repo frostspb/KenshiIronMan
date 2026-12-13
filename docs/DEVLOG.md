@@ -542,3 +542,38 @@ old folder gone), "run over" modal, F5/quickload blocked while DEAD, quit from D
 restart, menu Load of `_dead_Ironman-Faamin` blocked with BLOCK_DEAD + modal box, clean shutdown. Step 7
 closed. Follow-ups for Step 8: echo the quarantine result code and the run_id in the BLOCK_DEAD verdict
 log line.
+
+## Step 8 — Polish and v1.0.0 release (1.0.0, 2026-12-13)
+
+**Scope.** 8.1a source restructure (`src/core`, `src/ironman`, `src/tracer`, pure-logic extraction into
+`slot_name` / `ironman_passport_internal.h`), 8.1b unit tests (54 checks, CTest target `ironman_tests`),
+8.2 plugin split (`ironman_gate.cpp` -> gate + `gate_quit` + `gate_ui` + `ironman_gate_internal.h`,
+Step-6 diagnostics and 4 discovery hooks removed: gate detours 18 -> 14) and 8.3 documentation
+(`README.md` + `README_RUS.md`, identical structure). Two 8.1 deliverables were left OUT of v1.0.0 by
+owner decision: the config file (slot name / autosave interval / `dry_run` / `debug_log`) and the checksum
+inside `ironman.lock`. The registry checksum (6.3, salted FNV-1a-64 over the five fields + `slotRegistered`)
+is in and enforced. **v1.0.0 = 1.0.0-rc1 code with the version string bumped** in `src/version.h` and
+`PROJECT(VERSION)` in `CMakeLists.txt`.
+
+**Final manual regression (2026-12-13, `traces/step8_rc1_quit.txt`, `step8_rc1_regress.txt`,
+`step8_rc1_reload.txt`). PASS.**
+
+- New game + welcome HUD: intro line appears only after character creation (6.4 gate holds).
+- Save & Quit from the pause-menu quit: exit save lands in `Ironman-<leader>`, passport + registry
+  rewritten, then a clean engine exit - no unsaved-run warning.
+- 5-character regression run: repeated squad splits, knockouts and slavery captures produced **no false
+  DEAD** (KO / captured / unloaded members all count as alive, R6); exactly **one**
+  `SQUAD DEAD CONFIRMED` fired, after all five characters died far apart from each other.
+- Real quarantine: the slot folder was renamed to `_dead_<slot>` (no dry run), the "run over" modal
+  appeared, `showSave` / `showLoad` and quick save were blocked while DEAD.
+- Restart -> menu Load of the quarantined slot -> `BLOCK_DEAD` + modal, no `loadGame` call.
+- Zero plugin errors in all three runs; no SEH / access violation lines.
+
+**Known cosmetic notes (accepted for v1.0.0).**
+
+- The startup line `ironman gate: all 18 hooks installed` in `src/core/plugin.cpp` is a stale literal:
+  the gate installs 14 detours today (the tick hub and the tracer report on their own lines).
+- The three traces do not cover an `ALLOW_RUN` reload (a live run reloaded from the menu) or F9 while
+  DEAD; F5, pause-menu Save/Load, Save & Quit, quarantine and the dead-slot reload are covered.
+- Follow-ups from 8.1 stay open by design: the "deferred (paused/busy)" timer line, the interval echo and
+  level-gating the verbose per-poll sensor / tracer lines.
